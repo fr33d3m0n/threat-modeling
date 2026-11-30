@@ -1,9 +1,9 @@
-<!-- Threat Modeling Skill | Version 3.1.0 (20260313a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # STRIDE Threat Modeling System Architecture Analysis
 
-> **Version**: 3.1.0
-> **Date**: 2026-02-04 (updated 2026-03-13)
+> **Version**: 3.3.0 (20261130b) — see also [TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md](./TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md)
+> **Date**: 2026-02-04 (updated 2026-11-30)
 > **Purpose**: Comprehensive system architecture analysis with diagrams, module relationships, and formal workflow specification
 
 > **Note (v3.0.2)**: Architecture refactored for clarity and determinism:
@@ -199,6 +199,12 @@ Property S3: Count Conservation (P5→P6)
 
 Property S4: No Deadlock
   □ (current_state ≠ DONE ∧ current_state ≠ ERROR) → ◇ (next_transition)
+
+Property S5: TESM ↔ Session Alignment (v3.3.0)
+  □ (session_init(P) → valid_dag(task_queue.yaml, P1..P8[P8R]))
+
+Property S6: Atomic Locked State Writes (v3.3.0)
+  □ (state_write(target) → flock(target.lock) ∧ atomic_replace(NamedTemporaryFile, target))
 ```
 
 ### Liveness Properties (◇ = eventually)
@@ -229,7 +235,7 @@ Property L2: Error Recoverability
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────────────────┐
-│                           Code-First Deep Risk Analysis System v3.1.0                          │
+│                           Code-First Deep Risk Analysis System v3.3.0                          │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │                                                                                              │
 │  ┌───────────────────────────────────────────────────────────────────────────────────────┐ │
@@ -297,7 +303,7 @@ Property L2: Error Recoverability
 │  │  ├── stride_matrix.py (7.6KB)        ◄── Phase 5: STRIDE per Interaction             │ │
 │  │  │   └── Threat category calculation                                                 │ │
 │  │  │                                                                                    │ │
-│  │  ├── phase_data.py                    ◄── Cross-Phase Data & Validation (v3.1.0)    │ │
+│  │  ├── phase_data.py                    ◄── Cross-Phase Data & Validation (v3.3.0)    │ │
 │  │  │   └── YAML extraction, CP1/CP2/CP3 validation                                    │ │
 │  │  │                                                                                    │ │
 │  │  │  [Development Only - Not in Release]                                              │ │
@@ -317,12 +323,12 @@ Property L2: Error Recoverability
 │  │  ┌─────────────────────────────┐  ┌─────────────────────────────────────────────────┐│ │
 │  │  │    SQLite Databases         │  │           YAML Knowledge Files                   ││ │
 │  │  │                             │  │                                                   ││ │
-│  │  │  security_kb.sqlite (14MB)  │  │  security-design.yaml (17KB)                     ││ │
+│  │  │  security_kb.sqlite (~8.3MB)│  │  security-design.yaml (17KB)                     ││ │
 │  │  │  ├── CWE (974)              │  │  ├── 16 Security Domains                         ││ │
 │  │  │  ├── CAPEC (615)            │  │  └── Domain → STRIDE mapping                     ││ │
 │  │  │  ├── ATT&CK (835)           │  │                                                   ││ │
-│  │  │  ├── WSTG (121)             │  │  stride-library.yaml (5KB)                       ││ │
-│  │  │  ├── MASTG (206)            │  │  ├── STRIDE categories                           ││ │
+│  │  │  ├── WSTG (109)             │  │  stride-library.yaml (5KB)                       ││ │
+│  │  │  ├── MASTG (92)             │  │  ├── STRIDE categories                           ││ │
 │  │  │  ├── ASVS (345)             │  │  └── Element→threat mapping                      ││ │
 │  │  │  ├── Compliance (115)       │  │                                                   ││ │
 │  │  │  └── Embeddings (3,278)     │  │  capec-mappings.yaml (300KB)                     ││ │
@@ -744,7 +750,7 @@ Property L2: Error Recoverability
 │  ├─ --stride-compliance         │    │    │    │    │    │    │    │ ●  │                  │
 │  └─ --search (semantic)         │    │    │ ○  │ ○  │ ○  │ ○  │ ○  │    │                  │
 │                                 │    │    │    │    │    │    │    │    │                  │
-│  phase_data.py (v3.1.0)         │ ●  │ ●  │    │    │ ●  │ ●  │ ●  │ ●● │                  │
+│  phase_data.py (v3.3.0)         │ ●  │ ●  │    │    │ ●  │ ●  │ ●  │ ●● │                  │
 │  └─ Cross-phase data & CP valid │    │    │    │    │    │    │    │    │                  │
 │                                                                                              │
 │  Legend: ●● Primary usage  ● Secondary usage  ○ Optional usage                             │
@@ -900,11 +906,11 @@ Property L2: Error Recoverability
 | | Embeddings | 3,278 | 4.8MB |
 | **Layer 2** | Security Controls | 18 files | - |
 | | OWASP References | 73 files | - |
-| **Layer 3** | WSTG | 121 | - |
-| | MASTG | 206 | - |
+| **Layer 3** | WSTG | 109 | - |
+| | MASTG | 92 | - |
 | | ASVS | 345 | - |
 | **Layer 4** | Compliance | 115 controls | - |
-| **Total Core DB** | security_kb.sqlite | - | 14MB |
+| **Total Core DB** | security_kb.sqlite | - | ~8.3MB |
 | **Total Extension** | security_kb_extension.sqlite | - | 304MB |
 
 ---
@@ -1051,5 +1057,13 @@ Property L2: Error Recoverability
 
 ---
 
-**Document Version**: 3.1.0
-**Last Updated**: 2026-03-12
+## 10. v3.3.0 (`20261130b`) Dual-FSM, TESM & Tri-Host Mirror Extension
+
+- **Hierarchical Dual-FSM**: Outer `phase_data.py` phases `P1..P8[P8R]` compose with `scripts/task_state.py` TESM queue (`T-01..T-08`, optional `T-09`) and inner step phases `S1-THINKING` -> `S2-PLANNING` -> `S3-EXECUTING` -> `S4-REFLECTING`.
+- **P14 v4 Tri-Host Mirror**: Host task UIs (`TaskCreate`/`TaskUpdate`/`TaskList` with `ToolSearch`, `TodoWrite`, Codex `update_plan`, Antigravity `update_steps`) are non-authoritative projections driven exclusively from saved TESM transitions by the Lead single writer.
+- **Full Design & Hardening Spec**: See [TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md](./TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md).
+
+---
+
+**Document Version**: 3.3.0 (20261130b)
+**Last Updated**: 2026-11-30

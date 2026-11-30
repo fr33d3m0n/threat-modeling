@@ -1,8 +1,8 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # WORKFLOW.md - Orchestration Contracts
 
-**Version**: 3.2.0 (20260512a)
+**Version**: 3.3.0 (20261130b)
 **Purpose**: Phase orchestration, **structured data contracts**, validation gates, **FSM-enforced execution**
 
 > **Cross-References**:
@@ -49,18 +49,18 @@
                                          P8 ──p8_complete∧detailed──► P8R ──p8r_complete──┘
 ```
 
-### Phase Internal 4-Gate Sub-FSM
+### Phase Internal 4-Gate Sub-FSM (Synchronized with TESM `S1..S4`)
 
-Each Phase Pn internally follows:
+Each Phase `Pn` (`T-0N` in `task_queue.yaml`) internally executes the locked TESM step FSM via `scripts/task_state.py`:
 
 ```
-ENTRY ──[check_pass]──► THINKING ──► PLANNING ──► EXECUTING ◄──loop──► REFLECTING ──► EXIT
-  │                                                                                      │
-  └──[check_fail]────────────────────────────────────────────────────────────────────────┘
-                                                                            (emit pn_complete)
+ENTRY ─[check_pass]─► S1-THINKING ─► S2-PLANNING ─► S3-EXECUTING ◄─loop─► S4-REFLECTING ─► EXIT (--complete)
+  │                                                                                               │
+  └─[check_fail]──────────────────────────────────────────────────────────────────────────────────┘
+                                                                                    (emit pn_complete)
 ```
 
-> **Entry Gate Details**: See each `@phases/P{N}-*.md` file
+> **Entry Gate Details**: See each `${CLAUDE_SKILL_DIR}/phases/P{N}-*.md` file and `SKILL.md` "Task Surface Sync".
 
 ---
 
@@ -94,43 +94,43 @@ SESSION_ID = {PROJECT_NAME}_{YYYYMMDD_HHMMSS}
 Example: OPEN-WEBUI_20260130_143022
 ```
 
-### Directory Creation
+### Directory Creation (Automated via `--init`)
 
 ```bash
-SESSION_ID="${PROJECT_NAME}_$(date +%Y%m%d_%H%M%S)"
-mkdir -p ".phase_working/${SESSION_ID}/data"
-mkdir -p ".phase_working/${SESSION_ID}/reports"
+python3 "${CLAUDE_SKILL_DIR}/scripts/phase_data.py" --init --project "${PROJECT_NAME}" --path . [--detailed] --root .
+# Creates Risk_Assessment_Report/.phase_working/${SESSION_ID}/{data,reports}/
+# plus _session.yaml, _session_meta.yaml, and task_queue.yaml (T-01..T-08, or T-09 with --detailed)
 ```
 
 ### Session Metadata Schema
 
 ```yaml
-# .phase_working/{SESSION_ID}/_session_meta.yaml
-schema_version: "3.2.0 (20260512a)"
+# Global Index: Risk_Assessment_Report/.phase_working/_session_meta.yaml
+# Session Record: Risk_Assessment_Report/.phase_working/{SESSION_ID}/_session.yaml
+# TESM Queue:    Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml
+schema_version: "3.3.0"
 session_id: "{PROJECT}_{YYYYMMDD_HHMMSS}"
 project_name: "PROJECT-NAME"
 project_path: "/absolute/path"
 started_at: "ISO8601"
-language: "en"                    # en|zh|ja|ko
-skill_version: "3.2.0 (20260512a)"
-current_state: "P1"               # FSM current state
+skill_version: "3.3.0"
+current_phase: 1                  # Active STRIDE phase number (1..8)
+phases_completed: []              # Completed phase numbers in order
+status: "in_progress"             # in_progress | p8_completed_p8r_pending | completed | aborted
 
-phases:
-  P{N}:
-    status: "pending|in_progress|completed|failed"
-    started_at: null
-    completed_at: null
-    data_file: "data/P{N}_*.yaml"
-    report_file: "reports/P{N}-*.md"
-    validation:
-      exit_code: null
-      errors: []
+extraction_status:
+  phase{N}:
+    extracted: false
+    entities: 0
+    blocks: []
+    phase_end_completed: false
+# (Global index _session_meta.yaml also tracks current_session & last_completed)
 ```
 
 ### Sessions Index (Optional)
 
 ```yaml
-# .phase_working/_sessions_index.yaml
+# Risk_Assessment_Report/.phase_working/_sessions_index.yaml
 sessions:
   - session_id: "OPEN-WEBUI_20260130_143022"
     project_name: "OPEN-WEBUI"
@@ -144,25 +144,56 @@ sessions:
     current_phase: 8
 ```
 
-### Todo Creation
+### Host task list
 
-Create 8 items at session start:
+The host's task list is a view of `task_queue.yaml`, kept by the Lead where the host offers one (`SKILL.md` "Task Surface Sync"). Nothing in the workflow depends on it. The tool's own limits govern the view: its statuses, how many steps may be in progress, the size of its list. They never change TESM or `_session.yaml`. Keep one entry per phase task (`T-01..T-08`, or `T-01..T-09` with `--detailed`) rather than sub-task proliferation (single-tier queue invariant).
 
-```json
-[
-  {"content": "Phase 1: Project Understanding", "status": "pending"},
-  {"content": "Phase 2: Call Flow & DFD Analysis", "status": "pending"},
-  {"content": "Phase 3: Trust Boundary Evaluation", "status": "pending"},
-  {"content": "Phase 4: Security Design Review", "status": "pending"},
-  {"content": "Phase 5: STRIDE Threat Analysis", "status": "pending"},
-  {"content": "Phase 6: Risk Validation", "status": "pending"},
-  {"content": "Phase 7: Mitigation Planning", "status": "pending"},
-  {"content": "Phase 8: Report Generation", "status": "pending"}
-]
+**Deciding.** Look at the tool definitions in the current context; never call a tool to see whether it exists. Use the first complete interface below; a session normally offers only one:
+- the **Task tools**: `TaskCreate`, `TaskUpdate` and `TaskList` together (`TaskGet` when it is there too). A tool the host lists by name as deferred, with its schema not yet loaded, counts as offered: load its schema with the host's tool-search call (Claude Code: `ToolSearch` with `select:TaskCreate,TaskUpdate,TaskList`) before its first call, and never call it unloaded. Loading a schema is not a probe.
+- a **replacement list**, where each call replaces the whole list: `TodoWrite` (Claude Code, offered instead of the Task tools when `CLAUDE_CODE_ENABLE_TASKS=0`), `update_plan` (Codex) or `update_steps` (Antigravity CLI, `agy`).
+Background-task tools are not task lists: `agy`'s `manage_task` and Claude Code's `TaskStop` list, stop or feed background processes. With no interface, after a "no such tool", "disabled" or permission answer, or when the caller forbids session writes or non-read tools, there is no mirror in this context; look again only after a resume or compaction.
 
-# If --detailed flag is set, also add:
-# {"content": "Phase 8R: Detailed Risk Analysis (optional)", "status": "pending"}
-```
+**Saved first.** Mirror a transition only after its `task_state.py` command exited 0: the script prints the transition before it saves, so the printed line alone is not the proof. A `--set-phase` that exits 3 and prints "phase saved" did save the phase. When unsure, read `-g` and mirror what it shows. After a resume or a compaction, read `task_queue.yaml` itself for the full descriptions and block reasons: `-g` cuts descriptions at 40 characters and shows no reasons. For mirroring, "the ACTIVE task" refers to each task whose transition was saved.
+
+**What and when.** Mirror every saved change: `--register` from S-Init c on (a task registered later is mirrored once it is saved), `--start`, `--set-phase`, `--pause`, `--block`, `--unblock`, `--skip` and `--complete`. Never send a mirror call before Intake / `--init` or before S-Init c. Put the mirror call first in the next message, beside that message's first tool call, so the view changes while the work runs and no turn is added. When no work call follows (final report, a checkpoint pause, a session that stops blocked), send the call on its own and write the reply after its result. If the host refuses the call's arguments, correct them once without running `task_state.py` again; a second refusal ends the mirror.
+
+**Identity and presentation.** An entry's identity text is fixed once it is sent. The Task tools' subject, `TodoWrite`'s `content` and `update_plan`'s `step` are `T-NN [<session-id>] <description>`. An `update_steps` `title` is 2–6 plain words with no `T-NN`, session tag, phase code or code identifier. The phase and a block reason are presentation, and they follow the task's current saved state, not the command that changed it:
+- the phase goes in the `activeForm` (Task tools, `TodoWrite`), for example `S3 executing: Analyzing P2 data flows`, or in `update_plan`'s `explanation`;
+- a block reason goes in the description (Task tools) or in `update_plan`'s `explanation`;
+- where the interface has no such field (`update_steps`, and a blocked `TodoWrite` entry, whose `activeForm` is not shown), say it in one sentence in the message that carries the call.
+Phase words: S1 `thinking`, S2 `planning`, S3 `executing`, S4 `reflecting`. Show a phase only while the task is ACTIVE with a saved phase, and a reason only while it is BLOCKED.
+
+**Status map.**
+
+| TESM | Task tools | `TodoWrite`, `update_plan` | `update_steps` |
+|---|---|---|---|
+| PENDING | `pending` | `pending` | `pending` |
+| ACTIVE | `in_progress` | `in_progress` | `in_progress` |
+| DONE | `completed` | `completed` | `done` |
+| BLOCKED | `pending`, with "BLOCKED: <reason>" in the description; remove the line on `--unblock` or `--skip` | `pending` | `pending` |
+| SKIPPED | `TaskUpdate(status="deleted")` on this session's entry; never create or recreate it | left out | `skipped`, kept in the list |
+
+BLOCKED is not final, so no host shows it as finished. When the tool's description allows only one step in progress (Codex's `update_plan` says so), mark the ACTIVE task that the next call works on; show any other ACTIVE task as `pending` and name it in the presentation.
+
+**Task tools.**
+- *Identity.* `TaskCreate` with the subject `T-NN [<session-id>] <description>`, a description whose first line is `TESM: <absolute path of task_queue.yaml>`, an `activeForm` and `metadata={"tesm_id": "T-NN", "session": "<session-id>"}`. The metadata is a supplement: `TaskList` and `TaskGet` do not return it.
+- *Ownership.* An entry is this session's when this context created it (the id came back from your `TaskCreate`), or when its subject starts with `T-NN [<session-id>]` and `TaskGet` shows this session's `TESM:` path. A session id alone is not proof: two copies can collide. Change or delete only such an entry; when you cannot show it, leave the entry as it is and create your own. Never touch another session's entries.
+- *Reconcile.* Start with one `TaskList` call on its own, with no other mirror call in the same message, and wait for its answer; then create this session's missing tasks except SKIPPED ones, and correct each status. Reconcile at three points:
+  1. after S-Init c (the seeded `T-01..T-08`/`T-09` queue and dependency DAG exist);
+  2. after a resume or a compaction, once the state files are read;
+  3. before the final report, after the final transitions, also when the session stops blocked.
+
+**Replacement list** (`TodoWrite`, `update_plan`, `update_steps`). There is no `TaskList` here and no per-entry update: each call sends the whole list. Send this session's tasks in `-g` order, in the fields that tool takes (`TodoWrite`: `content`, `status`, `activeForm`; `update_plan`: `plan` items of `step` and `status`, and an `explanation`; `update_steps`: `steps` of `title` and `status`), at the moments above and at the three reconcile points. The list is this session's to replace when this session or this request started it. While it holds an unfinished checklist from work outside this session, keep no mirror: the call would erase that checklist. After a resume or a compaction, send the list again from `task_queue.yaml`.
+- *`update_steps`.* Mirror only while the queue holds 3 to 12 tasks, SKIPPED ones included; check this at every mirror point, start when the queue enters that range and stop when it leaves it. Send one step per task in `-g` order; never group tasks or pad the list. At S-Init c every step is `pending`; the first `in_progress` comes with the first saved `--start`. Reuse each title you still have; after a compaction, write it again from the description. Also send the list with the first tool call after each user message, until a live check shows that the checklist survives user turns.
+
+**When there was no usable interface, or it stopped working**, say one of these in the final summary, with the actual reason:
+- "The host task list was not kept: <reason, e.g. this run had no task-list tool, or `update_steps` takes 3 to 12 steps and this session has N tasks>. Task state: `<path>`, <counts by state>."
+- "The host task list stopped being kept when <reason, e.g. its tool became unavailable, or Codex rejected `update_plan` in Plan mode>; entries made before may be stale. Task state: `<path>`."
+
+**Host facts.** Whether to enable the tools is the user's choice; `threat-modeling` changes no settings.
+- *Claude Code*: Task tools may be delivered as deferred tools whose schemas are loaded via `ToolSearch`; `TodoWrite` replaces them when `CLAUDE_CODE_ENABLE_TASKS=0`.
+- *Codex* (CLI 0.171.0): `update_plan` allows at most one `in_progress` step and rejects `update_plan` in Plan mode (switch to execute/default mode or end the mirror on refusal).
+- *Antigravity CLI* (`agy` 1.5.18): `update_steps` replaces a list of 3 to 12 steps and hides once all steps are finished; `agy` caps single file reads at 46,080 bytes.
 
 ---
 
@@ -175,23 +206,26 @@ Create 8 items at session start:
 ### Phase Execution Algorithm
 
 ```
-FOR each phase N in [1..8]:
+FOR each phase N in [1..8] (and P8R if --detailed):
   1. PRECONDITION: current_state == P{N-1}.completed (except P1)
-  2. Read @phases/P{N}-*.md (instructions)
-  3. Execute 4-Gate: ENTRY → THINKING → PLANNING → EXECUTING → REFLECTING → EXIT
-  4. Write: data/P{N}_*.yaml (PRIMARY)
-  5. Write: reports/P{N}-*.md (SECONDARY)
-  6. Validate: python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --phase-end --phase N --root .
-  7. IF exit_code == 0: δ(P{N}, p{n}_complete) → P{N+1}
-  8. IF exit_code != 0: δ(P{N}, validation_fail) → ERROR, then fix and retry
+  2. TESM start: python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state Risk_Assessment_Report/.phase_working/${SESSION_ID}/task_queue.yaml --start --id T-0N
+     (mirror ACTIVE status if host task list is offered per "Host task list" above)
+  3. Read ${CLAUDE_SKILL_DIR}/phases/P{N}-*.md (read to end)
+  4. Execute 4-Gate: S1-THINKING → S2-PLANNING → S3-EXECUTING → S4-REFLECTING (--set-phase)
+  5. Write: Risk_Assessment_Report/.phase_working/${SESSION_ID}/data/P{N}_*.yaml (PRIMARY)
+  6. Write: Risk_Assessment_Report/.phase_working/${SESSION_ID}/reports/P{N}-*.md (SECONDARY)
+  7. Validate: python3 "${CLAUDE_SKILL_DIR}/scripts/phase_data.py" --phase-end --phase N --session-id "${SESSION_ID}" --root .
+  8. IF exit_code == 0: δ(P{N}, p{n}_complete) → P{N+1}; run task_state.py --complete --id T-0N
+  9. IF exit_code != 0: keep phase cursor fixed, δ(P{N}, validation_fail) → fix YAML and retry --phase-end
 
 POST-P8 (Optional P8R):
   IF --detailed flag OR user confirms after P8:
-    1. Read @phases/P8R-DETAILED-REPORT.md
-    2. Read P6+P7+P8 YAML data
-    3. Generate per-VR detailed analysis reports (12 elements each)
-    4. Write: Risk_Assessment_Report/detailed/VR-{NNN}-{slug}.md
-    5. Write: data/P8R_manifest.yaml
+    1. Run `phase_data.py --p8r-open --session-id "${SESSION_ID}" --root .` (or if T-09 is absent in task_queue.yaml, `--register --id T-09` + `--start --id T-09`); read `${CLAUDE_SKILL_DIR}/phases/P8R-DETAILED-REPORT.md`
+    2. If replaying an earlier phase with modified YAML payload, run `task_state.py --reopen --phase N` (or `--id T-0N`) alongside `phase_data.py --phase-end` so downstream tasks reopen atomically
+    3. Read P6+P7+P8 YAML data and execute S1..S4 steps (`--set-phase S1..S4`)
+    4. Generate per-VR detailed analysis reports in Risk_Assessment_Report/detailed/VR-{NNN}-{slug}.md
+    5. Write: Risk_Assessment_Report/.phase_working/${SESSION_ID}/data/P8R_manifest.yaml
+    6. Mark T-09 complete via `task_state.py --complete --id T-09`
 ```
 
 ### Checkpoint Phases (User Confirmation Required)
@@ -204,7 +238,7 @@ POST-P8 (Optional P8R):
 
 ### §2.1 Multi-Perspective Parallel Analysis
 
-Each phase (P2-P8) supports parallel sub-agent delegation via `Task` tool (`subagent_type: "general-purpose"`, `model: "opus"`). Multiple independent perspectives analyze the same upstream data, then merge results for comprehensive coverage.
+Each phase (P2-P8) supports host-neutral parallel sub-agent delegation (`Agent`/`Task` on Claude Code, sub-agents on Codex, or `invoke_subagent` on Antigravity CLI). Multiple independent read-only/isolated perspectives analyze the same upstream data and return structured findings to the Lead (Single Writer), which writes `task_queue.yaml`, `_session.yaml`, and phase YAML files.
 
 > **Rationale**: A single reviewer gravitates toward one issue type. Independent perspectives provide complementary coverage.
 > **Detailed Prompts**: See each `@phases/P{N}-*.md` Step 4
@@ -245,7 +279,7 @@ Each phase (P2-P8) supports parallel sub-agent delegation via `Task` tool (`suba
 ### Common Header (All Phases)
 
 ```yaml
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0"
 phase: {N}
 generated_at: "ISO8601"
 input_ref: "P{N-1}_*.yaml"  # Traceability (except P1)
@@ -255,9 +289,9 @@ input_ref: "P{N-1}_*.yaml"  # Traceability (except P1)
 
 ```yaml
 # Threat ID: T-{STRIDE}-{ElementID}-{Seq}
-# Example: T-S-P001-001 (Spoofing threat for Process P-001)
+# Example: T-S-P-001-001 (Spoofing threat for Process P-001)
 threats:
-  - id: T-S-P001-001
+  - id: T-S-P-001-001
     stride_category: "S"
     element_id: "P-001"
     cwe_refs: ["CWE-287"]
@@ -277,7 +311,7 @@ risk_summary:
 
 risk_details:
   - id: VR-001
-    threat_refs: ["T-S-P001-001"]  # Links back to P5
+    threat_refs: ["T-S-P-001-001"]  # Links back to P5
     validation_status: "verified|theoretical|pending|excluded"
 ```
 
@@ -319,7 +353,7 @@ mitigation_plan:
 | 5 | P5_threat_inventory.yaml | threat_inventory.summary.total > 0 |
 | 6 | P6_validated_risks.yaml | Count conservation balanced |
 | 7 | P7_mitigation_plan.yaml | Every VR-xxx has MIT-xxx |
-| 8 | P8_report_manifest.yaml | All 8 reports generated |
+| 8 | P8_report_manifest.yaml | 4 mandatory reports generated (8 with `--debug`) |
 
 ### Count Conservation
 
@@ -356,10 +390,9 @@ P5.threat_inventory.summary.total ==
 
 ### Session Interruption
 
-1. Check `.phase_working/{SESSION_ID}/_session_meta.yaml`
-2. Find last phase with `status: "completed"`
-3. Load that phase's YAML data file from `data/` subdirectory
-4. Resume from next phase
+1. Check `Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml` and `_session.yaml` / `_session_meta.yaml`
+2. Re-read `SKILL.md` and `WORKFLOW.md` if compacted; reconcile host task mirror if enabled
+3. Load the last completed phase YAML data file from `data/` subdirectory and resume from the active phase/step (`S1..S4`)
 
 > **SESSION_ID Format**: `{PROJECT_NAME}_{YYYYMMDD_HHMMSS}`
 > Example: `OPEN-WEBUI_20260130_143022`
@@ -384,10 +417,10 @@ P5.threat_inventory.summary.total ==
 ### Multi-Session Support
 
 ```
-.phase_working/
+Risk_Assessment_Report/.phase_working/
 ├── _sessions_index.yaml                   ← Optional session index
 ├── {PROJECT}_{YYYYMMDD_HHMMSS}/          ← Historical sessions
-└── {PROJECT}_{YYYYMMDD_HHMMSS}/          ← Current session (active)
+└── {PROJECT}_{YYYYMMDD_HHMMSS}/          ← Current session (active, with _session.yaml + task_queue.yaml)
 ```
 
 > **Session isolation enables**: Incremental analysis, historical comparison, rollback capability

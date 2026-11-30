@@ -1,4 +1,4 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # Phase 8: Report Generation
 
@@ -65,13 +65,13 @@ Synthesize 10-section main report + 7 auxiliary reports, must include complete P
 **Step 1: Read ALL P1-P7 Data** (BLOCKING - MUST execute)
 ```bash
 # Read all Phase YAML
-cat .phase_working/{SESSION_ID}/data/P1_project_context.yaml
-cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
-cat .phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
-cat .phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
-cat .phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
-cat .phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
-cat .phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml
 ```
 ⛔ If any upstream YAML does not exist or is invalid → STOP and return to complete upstream Phase
 
@@ -95,15 +95,15 @@ cat .phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml
 
 ⛔ PLANNING CHECK
 - Sub-tasks decomposed? [YES/NO]
-- Ready to TaskCreate? [YES/NO]
+- Ready to enter S3-EXECUTING (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-08`)? [YES/NO]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-**Step 3**: ⚠️ `TaskCreate` ALL sub-tasks before implementation (MANDATORY).
+**Step 3**: Confirm the phase sub-tasks in the execution plan and transition TESM to `S3-EXECUTING` (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-08`); mirror on the host task list only per `SKILL.md` "Task Surface Sync".
 
 **Step 4: Parallel Report Generation** (RECOMMENDED)
 
-Launch 4 `‖` sub-agent groups via `Task` tool (`subagent_type: "general-purpose"`, `model: "opus"`). Each generates 2 reports from P1-P7 data:
+Launch 4 `‖` sub-agent groups via the host's parallel sub-agent tool (read-only workers return results to the Lead single writer). Each generates 2 reports from P1-P7 data:
 
 | ‖ Group | Report A | Report B |
 |---------|----------|----------|
@@ -115,13 +115,13 @@ Launch 4 `‖` sub-agent groups via `Task` tool (`subagent_type: "general-purpos
 **Constraint**: Each report MUST include complete P6 POC code and P7 mitigation code — NO summarization or truncation.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-### ⚡ EXECUTION — TaskUpdate(in_progress) → Execute → Verify → TaskUpdate(completed) | Fail → Retry 3x → CHECKPOINT
+### ⚡ EXECUTION — S3-EXECUTING → Execute → Verify → S4-REFLECTING | Fail → Retry 3x → CHECKPOINT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 **Output Sequence** (CRITICAL):
-1. **Write YAML first**: `.phase_working/{SESSION_ID}/data/P8_report_manifest.yaml`
+1. **Write YAML first**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P8_report_manifest.yaml`
 2. **Then write 8 reports**: `Risk_Assessment_Report/{PROJECT}-*.md`
-3. **Copy Phase reports**: `.phase_working/{SESSION_ID}/reports/P*-*.md → Risk_Assessment_Report/`
+3. **Copy Phase reports**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P*-*.md → Risk_Assessment_Report/`
 
 **Prohibited Actions**:
 - ❌ "See P6 for details"
@@ -173,12 +173,12 @@ Launch 4 `‖` sub-agent groups via `Task` tool (`subagent_type: "general-purpos
 
 ## ⚠️ MANDATORY OUTPUT RULES
 
-> **CRITICAL**: Phase 8 requires 8 mandatory reports output to Risk_Assessment_Report/ directory.
+> **CRITICAL**: Default mode requires 4 mandatory reports (`RISK-ASSESSMENT-REPORT`, `RISK-INVENTORY`, `MITIGATION-MEASURES`, `PENETRATION-TEST-PLAN`) plus phase reports (`P1..P7-*.md`) in `Risk_Assessment_Report/`. `--debug` mode generates all 8 reports plus `EVALUATION-REPORT.md` and published `.phase_working/` artifacts.
 
 ### Output Validation
 
 Phase 8 CANNOT complete until:
-1. All 8 mandatory reports exist in `Risk_Assessment_Report/`
+1. All mode-required reports (4 in Default, 8 in `--debug`) exist in `Risk_Assessment_Report/`
 2. Main report contains all 10 sections with complete content
 3. P6 POCs and attack chains included verbatim (not summarized)
 4. P7 mitigations included with full code examples
@@ -196,7 +196,7 @@ Phase 8 CANNOT complete until:
 | Report generation fails | File write error | Check permissions, retry with explicit path |
 | Content aggregation mismatch | Count discrepancy | Verify phase YAML counts match report counts |
 
-**Fallback Strategy**: If a specific phase YAML cannot be parsed, use the corresponding phase MD report as secondary source. Mark affected sections with `[Source: MD Report - verify against YAML]`.
+**Recovery Strategy (No Silent Prose Fallback)**: Silent parsing of prose Markdown tables as authoritative phase data is prohibited (`PROSE_FALLBACK_REMOVED`). If a phase YAML is missing or invalid, fix the YAML file or re-extract fenced ```` ```yaml:{block_name} ```` blocks via `phase_data.py --phase-end` before re-running Phase 8.
 
 ---
 
@@ -208,13 +208,13 @@ Phase 8 CANNOT complete until:
 
 **Required Input Files**:
 ```
-.phase_working/{SESSION_ID}/data/P1_project_context.yaml
-.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
-.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
-.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
-.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
-.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
-.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml
 ```
 
 ## Output Context
@@ -227,7 +227,7 @@ Phase 8 CANNOT complete until:
 # P8_report_manifest.yaml Schema Definition
 session_id: "{SESSION_ID}"
 timestamp: "ISO8601"
-version: "3.2.0 (20260512a)"
+version: "3.3.0 (20261130b)"
 
 generation_summary:
   total_reports: 8
@@ -284,7 +284,7 @@ test_case_mapping:
     coverage_percentage: 0.0
 
 phase_outputs_published:
-  - source: ".phase_working/{SESSION_ID}/reports/P1-*.md"
+  - source: "Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P1-*.md"
     target: "Risk_Assessment_Report/"
     status: copied
   # ... P2-P7
@@ -308,9 +308,9 @@ Synthesize all phase outputs into complete threat model documentation. Every fin
 
 **Query Commands**:
 ```bash
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --compliance nist-csf
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --compliance iso27001
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --asvs-level L2 --asvs-chapter V1
+${CLAUDE_SKILL_DIR}/kb --compliance nist-csf
+${CLAUDE_SKILL_DIR}/kb --compliance iso27001
+${CLAUDE_SKILL_DIR}/kb --asvs-level L2 --asvs-chapter V1
 ```
 
 ---
@@ -321,13 +321,13 @@ ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --asvs-level L2 --asvs-chapter V1
 
 ```bash
 # Read each phase YAML data file (PRIMARY source)
-.phase_working/{SESSION_ID}/data/P1_project_context.yaml
-.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
-.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
-.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
-.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
-.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
-.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml
 ```
 
 ### Step 2: Extract Structured Data
@@ -370,7 +370,7 @@ Create all 8 mandatory reports in `Risk_Assessment_Report/`
 # {PROJECT} Risk Assessment Report
 
 **Generated**: {timestamp}
-**Skill Version**: 3.2.0
+**Skill Version**: 3.3.0
 **Assessment Scope**: {project_path}
 
 ---
@@ -888,16 +888,16 @@ Complete P6 attack chains with diagrams.
 
 ## Phase Output Publication
 
-Copy from `.phase_working/{SESSION_ID}/reports/` to `Risk_Assessment_Report/`:
+Copy from `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/` to `Risk_Assessment_Report/`:
 
 ```bash
-cp .phase_working/{SESSION_ID}/reports/P1-PROJECT-UNDERSTANDING.md Risk_Assessment_Report/
-cp .phase_working/{SESSION_ID}/reports/P2-DFD-ANALYSIS.md Risk_Assessment_Report/
-cp .phase_working/{SESSION_ID}/reports/P3-TRUST-BOUNDARY.md Risk_Assessment_Report/
-cp .phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md Risk_Assessment_Report/
-cp .phase_working/{SESSION_ID}/reports/P5-STRIDE-THREATS.md Risk_Assessment_Report/
-cp .phase_working/{SESSION_ID}/reports/P6-RISK-VALIDATION.md Risk_Assessment_Report/
-cp .phase_working/{SESSION_ID}/reports/P7-MITIGATION-PLAN.md Risk_Assessment_Report/
+cp Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P1-PROJECT-UNDERSTANDING.md Risk_Assessment_Report/
+cp Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P2-DFD-ANALYSIS.md Risk_Assessment_Report/
+cp Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P3-TRUST-BOUNDARY.md Risk_Assessment_Report/
+cp Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md Risk_Assessment_Report/
+cp Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P5-STRIDE-THREATS.md Risk_Assessment_Report/
+cp Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P6-RISK-VALIDATION.md Risk_Assessment_Report/
+cp Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P7-MITIGATION-PLAN.md Risk_Assessment_Report/
 ```
 
 ---

@@ -1,8 +1,8 @@
-# Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
+# Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
 # Machine-readable tool availability matrix for runtime discovery.
 # Used by phase_data.py --tools (future) and referenced by references/tool-integration-guide.md.
 
-schema_version: "3.2.0"
+schema_version: "3.3.0"
 
 tools:
   luoshu:

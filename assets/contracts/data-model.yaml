@@ -1,7 +1,7 @@
-# Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
+# Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
 
 # Data Model Contract
-# Version: 3.2.0 (20260512a)
+# Version: 3.3.0 (20261130b)
 # Purpose: Define all entity schemas and relationships for threat modeling
 
 # =============================================================================
@@ -957,7 +957,7 @@ P8RManifest:
     schema_version:
       type: string
       required: true
-      value: "3.2.0"
+      value: "3.3.0"
     phase:
       type: string
       required: true
@@ -2507,7 +2507,7 @@ KBQueryContract:
   # KB Usage Logging Template
   # ============================================================
   usage_log_template:
-    schema_version: "3.2.0 (20260512a)"
+    schema_version: "3.3.0 (20261130b)"
     phase: "P{N}"
     kb_available: true
     queries_made:
@@ -2536,14 +2536,15 @@ KBQueryContract:
 # Count Conservation Rule
 # =============================================================================
 CountConservation:
-  description: "Formula ensuring all threats are accounted for in Phase 6"
-  formula: "P5.threat_inventory.total = verified + theoretical + pending + excluded"
+  description: "Formula ensuring all threats are accounted for in Phase 6 without active/excluded overlap"
+  formula: "P5.threat_inventory.total = verified + theoretical + pending + excluded (p6_excluded)"
   validation:
     rule: |
       FOR each threat T in P5.threat_inventory:
-        T MUST appear in exactly one VR.threat_refs[]
-        OR T.status = 'excluded' with documented reason
+        T MUST appear in either VR.threat_refs[] (active) OR excluded_threats[] (p6_excluded), NEVER both (active_excluded_overlap == 0)
+        AND T.status = 'excluded' requires documented reason
+      GAP-xxx traceability is aggregated across both gap_refs[] and finding_refs[]
   checkpoints:
-    cp1: "P6.input_count = P5.threat_inventory.summary.total"
+    cp1: "P6.input_count = P5.threat_inventory.summary.total (rejects active_excluded_overlap)"
     cp2: "sum(verified, theoretical, pending, excluded) = input_count"
-    cp3: "RISK-INVENTORY.count = P6.final_risk_count"
+    cp3: "RISK-INVENTORY.count = P6.final_risk_count (no silent prose fallback)"

@@ -1,8 +1,18 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
-# Threat Modeling Skill v3.2.0
+# Threat Modeling Skill v3.3.0
 
 AI-native automated software risk analysis skill. LLM-driven, Code-First approach for comprehensive security risk assessment, threat modeling, security analysis, security audit, and penetration testing.
+
+## What's New in v3.3.0
+
+- **Dual-FSM Orchestration & Modular `scripts/stride_lib/`**: Outer domain FSM (`P1..P8[P8R]`) paired with TESM (`task_state.py`), canonical `accepted_payload_sha256` replay/reopen (`--reopen`, `--p8r-open`), `LOCK_ORDER_HIERARCHY` (`meta -> session -> queue`), `if-still-owned` rollback guard, and 9 shared `stride_lib` modules under legacy facades
+- **Tri-Host TUI Task-List Mirror (P14 v4)**: Capability-gated mirror across **Claude Code** (`TaskCreate`/`TaskUpdate`/`TaskList` with deferred `ToolSearch` or `TodoWrite`), **Codex CLI** (`update_plan`), and **Antigravity CLI (`agy`)** (`update_steps`), with Lead single-writer isolation and no absent-tool probing
+- **Prompt & Compaction Hardening (B-081)**: Normalized path anchors to `${CLAUDE_SKILL_DIR}`, compacted `SKILL.md` to fit inside Claude Code's 20k compaction window (`18,208` rendered chars vs `19,851` cut), added `LA` (`Least Agency`) principle, and added explicit `46,080`-byte read-to-end guards for large specs (`P2-DFD-ANALYSIS.md`, `data-model.yaml`)
+- **Rebuilt SQLite KB & End-to-End Security Hardening**: Atomic `security_kb.sqlite` (`974` CWE/FTS, `306` CAPEC->ATT&CK, `109/92/345` WSTG/MASTG/ASVS 5.0, `--kb-path`), bounded YAML + `O_NOFOLLOW`, `stride_matrix` normalization & bounds, `active_excluded_overlap` + `GAP-*` `finding_refs` validation, `PROSE_FALLBACK_REMOVED`, and CSP/SRI `10.9.1` HTML sanitization
+- **Formal & Compliance Verification**: Verified via `test_formal_properties.py` (`S1-S6`, `L1-L2`), `test_task_surface_sync.py`, `test_v330b_remediation.py`, and sealed holdout suite `test/holdout_v330b/test_holdout_v330b.py`; architecture documented in [`docs/TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md`](docs/TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md)
+
+See [CHANGELOG.md](CHANGELOG.md) for full version history.
 
 ## What's New in v3.2.0
 
@@ -48,7 +58,7 @@ git clone https://github.com/fr33d3m0n/threat-modeling.git \
 
 ### Requirements
 
-- Claude Code CLI
+- Claude Code CLI, Codex CLI, or Antigravity CLI (`agy`)
 - Python 3.10+
 - SQLite3 (for knowledge base queries)
 
@@ -311,19 +321,19 @@ Output format:
 
 ```
 {PROJECT_ROOT}/
-├── Risk_Assessment_Report/           # Final reports (P8)
-│   ├── {PROJECT}-RISK-ASSESSMENT-REPORT.md
-│   ├── {PROJECT}-RISK-INVENTORY.md
-│   ├── {PROJECT}-PENETRATION-TEST-PLAN.md
-│   └── ...
-└── .phase_working/{SESSION_ID}/      # Working data
-    ├── data/                         # YAML phase data
-    │   ├── P1_project_context.yaml
-    │   ├── P2_dfd_elements.yaml
-    │   └── ...
-    └── reports/                      # Markdown reports
-        ├── P1-PROJECT-UNDERSTANDING.md
-        └── ...
+└── Risk_Assessment_Report/           # Final reports (P8)
+    ├── {PROJECT}-RISK-ASSESSMENT-REPORT.md
+    ├── {PROJECT}-RISK-INVENTORY.md
+    ├── {PROJECT}-PENETRATION-TEST-PLAN.md
+    ├── ...
+    └── .phase_working/{SESSION_ID}/  # Working data
+        ├── data/                     # YAML phase data
+        │   ├── P1_project_context.yaml
+        │   ├── P2_dfd_elements.yaml
+        │   └── ...
+        └── reports/                  # Markdown reports
+            ├── P1-PROJECT-UNDERSTANDING.md
+            └── ...
 ```
 
 ## Script Commands
@@ -353,7 +363,7 @@ python scripts/unified_kb_query.py --all-llm
 python scripts/module_discovery.py /path/to/project --p1-discovery
 ```
 
-### Phase Data Management
+### Phase Data & Task Queue Management
 
 ```bash
 # Query previous phase data
@@ -362,8 +372,11 @@ python scripts/phase_data.py --query --phase 1 --root /path/to/project
 # Validate phase output
 python scripts/phase_data.py --validate --phase 2 --root /path/to/project
 
-# Initialize new session
+# Initialize new session (auto-seeds task_queue.yaml)
 python scripts/phase_data.py --init --project "PROJECT-NAME" --path /path/to/project
+
+# Query TESM task queue
+python scripts/task_state.py --state Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml --summary
 ```
 
 ## 8-Phase Workflow

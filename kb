@@ -1,11 +1,11 @@
-#!/bin/bash
-# Knowledge Base Query Wrapper - can be called from anywhere
+#!/bin/sh
+# Knowledge Base Query Wrapper - POSIX compatible, works from any directory
 # Usage: ./kb --stride spoofing
 #        ./kb --full-chain CWE-89
-#
-# Works from any directory by auto-detecting skill path
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 KB_SCRIPT="$SCRIPT_DIR/scripts/unified_kb_query.py"
 
 if [ ! -f "$KB_SCRIPT" ]; then
@@ -13,4 +13,16 @@ if [ ! -f "$KB_SCRIPT" ]; then
     exit 1
 fi
 
-exec python "$KB_SCRIPT" "$@"
+PYTHON_BIN="${PYTHON_BIN:-}"
+if [ -z "$PYTHON_BIN" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        PYTHON_BIN="python3"
+    elif command -v python >/dev/null 2>&1; then
+        PYTHON_BIN="python"
+    else
+        echo "Error: python3/python not found in PATH" >&2
+        exit 1
+    fi
+fi
+
+exec "$PYTHON_BIN" "$KB_SCRIPT" "$@"

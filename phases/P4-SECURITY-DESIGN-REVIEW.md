@@ -1,4 +1,4 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # Phase 4: Security Design Review
 
@@ -62,12 +62,12 @@ Evaluate project's design maturity across 16 security domains, identify security
 **Step 1: Read Upstream Data** (BLOCKING - MUST execute)
 ```bash
 # Read P1-P3 YAML data (choose one method)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --aggregate --phases 1,2,3 --format summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --aggregate --phases 1,2,3 --format summary --root .
 
 # Or read directly
-cat .phase_working/{SESSION_ID}/data/P1_project_context.yaml
-cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
-cat .phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
 ```
 ⛔ If any file does not exist or is invalid → STOP and return to complete upstream Phase
 
@@ -91,15 +91,15 @@ cat .phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
 
 ⛔ PLANNING CHECK
 - Sub-tasks decomposed? [YES/NO]
-- Ready to TaskCreate? [YES/NO]
+- Ready to enter S3-EXECUTING (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-04`)? [YES/NO]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-**Step 3**: ⚠️ `TaskCreate` ALL sub-tasks before implementation (MANDATORY).
+**Step 3**: Confirm the phase sub-tasks in the execution plan and transition TESM to `S3-EXECUTING` (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-04`); mirror on the host task list only per `SKILL.md` "Task Surface Sync".
 
 **Step 4: Multi-Perspective Parallel Analysis** (RECOMMENDED)
 
-Launch 7 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `model: "opus"`). Each receives P1-P3 data + its perspective prompt:
+Launch 7 `‖` sub-agents via the host's parallel sub-agent tool (read-only workers return results to the Lead single writer). Each receives P1-P3 data + its perspective prompt:
 
 **Domain Experts** (assess specific security control domains):
 
@@ -122,12 +122,12 @@ Launch 7 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `
 **Merge**: Union of all GAP-xxx → deduplicate by domain+control → cross-reference perspectives for severity calibration.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-### ⚡ EXECUTION — TaskUpdate(in_progress) → Execute → Verify → TaskUpdate(completed) | Fail → Retry 3x → CHECKPOINT
+### ⚡ EXECUTION — S3-EXECUTING → Execute → Verify → S4-REFLECTING | Fail → Retry 3x → CHECKPOINT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 **Output Sequence** (CRITICAL):
-1. **Write YAML FIRST**: `.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml`
-2. **Write MD SECOND**: `.phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md`
+1. **Write YAML FIRST**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml`
+2. **Write MD SECOND**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md`
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ### 🔍 REFLECTION - Completion Verification
@@ -141,7 +141,7 @@ Launch 7 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `
 
 | Check Item | Status |
 |------------|--------|
-| All sub-tasks completed? (TaskList check) | [✅/❌] |
+| All sub-tasks completed? (TESM `task_queue.yaml` check) | [✅/❌] |
 | P4_security_gaps.yaml exists and valid? | [✅/❌] |
 | design_matrix contains all 16 domains? | [✅/❌] |
 | Every Gap has unique ID (GAP-xxx)? | [✅/❌] |
@@ -161,8 +161,8 @@ Launch 7 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `
 
 ### ⚠️ Dual Output (YAML first → MD second)
 
-1. **YAML** (PRIMARY): `.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml`
-2. **MD** (SECONDARY): `.phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md`
+1. **YAML** (PRIMARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml`
+2. **MD** (SECONDARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md`
 - ❌ Writing only .md without .yaml | ✅ .yaml is the authoritative data source
 
 ### Required Data Sections in YAML
@@ -177,11 +177,11 @@ Launch 7 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `
 ### Validation Gate
 
 Phase 4 CANNOT complete until:
-1. `.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml` exists and is valid YAML
+1. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml` exists and is valid YAML
 2. `design_matrix` contains all 16 domains (10 core + 6 extended)
 3. Every gap has unique ID (GAP-xxx format) and risk_level assigned
 4. Every domain has `assessed: true` or `assessed: false` (N/A)
-5. `.phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md` exists
+5. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md` exists
 
 ### Coverage Verification (CRITICAL)
 
@@ -514,24 +514,24 @@ domain_coverage_verification:
 
 ```bash
 # Step 1: Get aggregate summary from P1-P3
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --aggregate --phases 1,2,3 --format summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --aggregate --phases 1,2,3 --format summary --root .
 
 # Step 2: Get P1 modules for coverage tracking
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --type modules --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --type modules --root .
 
 # Step 3: Get P2 DFD elements for security mapping
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
 
 # Step 4: Get P3 boundaries for gap context
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 3 --summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 3 --summary --root .
 ```
 
 **Or read YAML directly**:
 ```bash
 # PRIMARY sources - ALL REQUIRED
-cat .phase_working/{SESSION_ID}/data/P1_project_context.yaml
-cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
-cat .phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
 ```
 
 **CRITICAL**: Do NOT assess security domains from memory. MUST read P1-P3 data first!
@@ -562,10 +562,10 @@ Evaluate project's design maturity across all 16 security domains, identify gaps
 
 **Query Commands**:
 ```bash
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --control authentication       # Domain-specific controls
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --stride-controls S            # STRIDE category controls
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --control api                  # Full control details
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --control {ext_domain}         # Extended domain (may have limited support)
+${CLAUDE_SKILL_DIR}/kb --control authentication       # Domain-specific controls
+${CLAUDE_SKILL_DIR}/kb --stride-controls S            # STRIDE category controls
+${CLAUDE_SKILL_DIR}/kb --control api                  # Full control details
+${CLAUDE_SKILL_DIR}/kb --control {ext_domain}         # Extended domain (may have limited support)
 ```
 
 ### KB Usage Log (MANDATORY per GAP-4 Contract)
@@ -854,11 +854,11 @@ For each domain:
 
 ## Gap Documentation Format
 
-> **File Path**: `.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml`
+> **File Path**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml`
 
 ```yaml
 # P4_security_gaps.yaml - Phase 4 Data Output
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0 (20261130b)"
 phase: 4
 generated_at: "ISO8601 timestamp"
 
@@ -1105,8 +1105,8 @@ For automated vulnerability scanning, supplement manual domain review with stati
 Before marking Phase 4 complete:
 
 **Data File Requirements**:
-- [ ] `.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml` exists
-- [ ] YAML is valid with `schema_version: "3.2.0 (20260512a)"`
+- [ ] `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml` exists
+- [ ] YAML is valid with `schema_version: "3.3.0 (20261130b)"`
 - [ ] `security_gaps.summary` contains all required statistics
 - [ ] `security_gaps.design_matrix` has all 16 domains
 - [ ] Each domain has `assessed`, `rating`, `gaps_count`, `risk_level`
@@ -1121,7 +1121,7 @@ Before marking Phase 4 complete:
 - [ ] OWASP refs mapped where applicable
 
 **Report File Requirements**:
-- [ ] `.phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md` exists
+- [ ] `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P4-SECURITY-REVIEW.md` exists
 - [ ] Executive summary with statistics
 - [ ] Complete assessment matrix (16 domains)
 - [ ] Gap analysis with recommendations

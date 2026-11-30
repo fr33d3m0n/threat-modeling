@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
+# Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
 
 """
 Module Discovery Script for STRIDE Threat Modeling (P1 Phase).
@@ -57,6 +57,55 @@ try:
     YAML_AVAILABLE = True
 except ImportError:
     YAML_AVAILABLE = False
+
+
+MAX_SCAN_FILE_BYTES = 1024 * 1024
+
+
+def _safe_read_code_file(file_path: Path, project_root: Path, max_bytes: int = MAX_SCAN_FILE_BYTES) -> Optional[str]:
+    """Read up to max_bytes of a regular non-symlink code file confined inside project_root."""
+    try:
+        real_root = project_root.resolve()
+        # Check every component under project_root for symlinks
+        rel = file_path.relative_to(project_root) if file_path.is_absolute() else file_path
+        cur = project_root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        resolved = file_path.resolve()
+        if not resolved.is_relative_to(real_root) or not resolved.is_file():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(resolved), flags)
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raw = raw[:max_bytes]
+        return raw.decode("utf-8", errors="ignore")
+    except (OSError, ValueError):
+        return None
+
+
+CANONICAL_ENTRY_POINT_TYPES_14 = (
+    "rest_api",
+    "internal_api",
+    "graphql",
+    "websocket",
+    "cron_jobs",
+    "message_queue",
+    "webhooks",
+    "file_upload",
+    "health_endpoints",
+    "debug_endpoints",
+    "llm_gateway",
+    "model_endpoint",
+    "rag_pipeline",
+    "agent_tool",
+)
+
+ENTRY_TYPE_CANONICAL_MAP = {t: t for t in CANONICAL_ENTRY_POINT_TYPES_14}
+ENTRY_TYPE_CANONICAL_MAP["web_api"] = "rest_api"
 
 
 # Common patterns to exclude
@@ -425,10 +474,13 @@ LAYER3_DYNAMIC_PATTERNS = {
             r"add_route\s*\(\s*f['\"]",  # f-string in route
             r"\.route\s*\(\s*[^'\"]+\+",  # String concatenation
             r"url\s*=\s*[^'\"]+\+\s*['\"]",
+            r"(?:app|router)\.(?:get|post|put|delete|patch|all|use)\s*\(\s*`[^`]*\$\{[^}]+\}",  # JS/TS template route
+            r"(?:app|router)\.(?:get|post|put|delete|patch|all|use)\s*\(\s*[A-Za-z_$][\w$]*\s*,",  # JS/TS non-literal route arg
+            r"(?:app|router)\s*\[\s*[^\]]+\s*\]\s*\(",  # Dynamic method dispatch on router
         ],
         "confidence": 0.55,
         "risk": "MEDIUM",
-        "description": "URL paths constructed dynamically",
+        "description": "URL paths or router handlers constructed dynamically",
     },
     "runtime_registration": {
         "patterns": [
@@ -539,6 +591,7 @@ def list_files(
     directories = []
     total_size = 0
     extension_counts: Dict[str, int] = {}
+    visited_dirs = {root}
 
     def walk(current: Path, depth: int):
         nonlocal total_size
@@ -555,16 +608,20 @@ def list_files(
             if should_exclude(entry, excludes):
                 continue
 
-            # S1 fix: Symlink boundary check — prevent escape from project root
+            # S1 fix: Symlink boundary check & loop guard — prevent escape or cyclic traversal
             if entry.is_symlink():
                 try:
                     resolved = entry.resolve()
-                    if not str(resolved).startswith(str(root.resolve())):
-                        continue  # Skip symlinks pointing outside project
+                    resolved.relative_to(root)
                 except (OSError, ValueError):
-                    continue
+                    continue  # Skip symlinks pointing outside project
+            else:
+                resolved = entry.resolve()
 
             if entry.is_dir():
+                if resolved in visited_dirs:
+                    continue
+                visited_dirs.add(resolved)
                 rel_path = entry.relative_to(root)
                 directories.append(str(rel_path))
                 walk(entry, depth + 1)
@@ -698,9 +755,10 @@ def detect_project_type(result: Dict) -> Dict:
         if score > 0:
             detected.append({"type": proj_type, "confidence_score": score})
 
+    sorted_types = sorted(detected, key=lambda x: -x["confidence_score"])
     return {
-        "detected_types": sorted(detected, key=lambda x: -x["confidence_score"]),
-        "primary_type": detected[0]["type"] if detected else "unknown",
+        "detected_types": sorted_types,
+        "primary_type": sorted_types[0]["type"] if sorted_types else "unknown",
     }
 
 
@@ -1117,7 +1175,11 @@ def discover_layer1_routes(
                 "python_scheduler", "python_file_upload",
                 "debug_endpoints", "health_endpoints", "grpc_service"],
         ".js": ["javascript_express"],
+        ".mjs": ["javascript_express"],
+        ".cjs": ["javascript_express"],
+        ".jsx": ["javascript_express"],
         ".ts": ["javascript_express"],
+        ".tsx": ["javascript_express"],
         ".java": ["java_spring"],
         ".go": ["go_gin"],
     }
@@ -1128,12 +1190,8 @@ def discover_layer1_routes(
             continue
 
         file_path = project_root / file_info["path"]
-        if not file_path.exists():
-            continue
-
-        try:
-            content = file_path.read_text(encoding="utf-8", errors="ignore")
-        except (IOError, OSError):
+        content = _safe_read_code_file(file_path, project_root)
+        if content is None:
             continue
 
         # Check patterns for this file type
@@ -1267,20 +1325,10 @@ def discover_layer2_imports(
             continue
 
         file_path = project_root / file_info["path"]
-        if not file_path.exists():
+        raw_content = _safe_read_code_file(file_path, project_root)
+        if raw_content is None:
             continue
-
-        try:
-            # Only read first 100 lines for imports
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                lines = []
-                for i, line in enumerate(f):
-                    if i >= 100:
-                        break
-                    lines.append(line)
-                content = "".join(lines)
-        except (IOError, OSError):
-            continue
+        content = "\n".join(raw_content.splitlines()[:100])
 
         for framework_key, framework_config in LAYER2_IMPORT_PATTERNS.items():
             for pattern in framework_config["patterns"]:
@@ -1323,7 +1371,7 @@ def discover_layer3_dynamic(
         Dict with dynamic route indicators
     """
     indicators = []
-    code_extensions = {".py", ".js", ".ts", ".java", ".go", ".rb"}
+    code_extensions = {".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".java", ".go", ".rb"}
 
     for file_info in files:
         ext = (file_info.get("extension") or "").lower()
@@ -1331,12 +1379,8 @@ def discover_layer3_dynamic(
             continue
 
         file_path = project_root / file_info["path"]
-        if not file_path.exists():
-            continue
-
-        try:
-            content = file_path.read_text(encoding="utf-8", errors="ignore")
-        except (IOError, OSError):
+        content = _safe_read_code_file(file_path, project_root)
+        if content is None:
             continue
 
         for indicator_type, indicator_config in LAYER3_DYNAMIC_PATTERNS.items():
@@ -1361,16 +1405,18 @@ def discover_layer3_dynamic(
                             "layer": 3,
                         })
 
-    # Assign Finding IDs to HIGH risk indicators (P1-GAP-06 fix)
+    # Assign Finding IDs to dynamic route indicators (P1-GAP-06 + F-13 schema alignment)
     finding_seq = 1
     architecture_findings = []
     for ind in indicators:
-        if ind["risk"] == "HIGH":
+        if ind["risk"] == "HIGH" or ind["type"] == "dynamic_url_construction":
             finding_id = f"F-P1-{finding_seq:03d}"
             ind["finding_id"] = finding_id
             architecture_findings.append({
                 "id": finding_id,
-                "type": "dynamic_route",
+                "phase": 1,
+                "type": "architecture",
+                "indicator_type": ind["type"],
                 "title": f"Dynamic Route Indicator: {ind['type']}",
                 "description": ind["description"],
                 "severity": "HIGH" if ind["risk"] == "HIGH" else "MEDIUM",
@@ -1509,37 +1555,17 @@ def suggest_security_level(path: str, name: str) -> Tuple[str, str, float]:
 
 def generate_module_id(path: str, index: int, prefix: str = "M") -> str:
     """
-    Generate a module ID from path.
-
-    Format: M-{abbreviated_name} or M-{index:03d} if name is too complex
+    Generate canonical numeric module ID matching `data-model.yaml` (^M-\\d{3}$).
 
     Args:
         path: Module directory path
-        index: Sequential index for fallback
+        index: Sequential 1-based module index
         prefix: ID prefix (default: "M")
 
     Returns:
-        Module ID string
+        Canonical module ID string (e.g., M-001)
     """
-    # Extract meaningful name from path
-    parts = path.replace("\\", "/").split("/")
-    # Filter out common non-meaningful parts
-    skip_parts = {"src", "lib", "app", "main", ".", ""}
-    meaningful_parts = [p for p in parts if p.lower() not in skip_parts]
-
-    if meaningful_parts:
-        # Use last meaningful part as base name
-        base_name = meaningful_parts[-1]
-        # Clean and abbreviate
-        clean_name = re.sub(r'[^a-zA-Z0-9]', '', base_name)
-        if len(clean_name) > 10:
-            # Abbreviate long names
-            clean_name = clean_name[:8]
-        if clean_name:
-            return f"{prefix}-{clean_name.lower()}"
-
-    # Fallback to index-based ID
-    return f"{prefix}-{index:03d}"
+    return f"{prefix}-{max(1, int(index)):03d}"
 
 
 def generate_module_inventory_suggestions(
@@ -1618,8 +1644,16 @@ def generate_module_inventory_suggestions(
         # Suggest security level
         security_level, reason, level_confidence = suggest_security_level(path, name)
 
-        # Count files in this module
-        module_files = [f for f in files if f.get("path", "").startswith(path)]
+        # Count files in this module (strict path boundary match)
+        norm_path = path.rstrip("/")
+        if norm_path in ("", "."):
+            module_files = list(files)
+        else:
+            prefix = norm_path + "/"
+            module_files = [
+                f for f in files
+                if f.get("path", "") == norm_path or f.get("path", "").startswith(prefix)
+            ]
         total_loc = sum(f.get("size", 0) for f in module_files)  # Approximate LOC
 
         modules.append({
@@ -1658,6 +1692,7 @@ def calculate_coverage_confidence(
     layer2_imports: Dict,
     layer3_dynamic: Dict,
     enhanced_tools: Dict,
+    scanned_paths: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """
     Calculate overall coverage confidence based on three-layer discovery.
@@ -1697,11 +1732,29 @@ def calculate_coverage_confidence(
     high_risk_count = layer3_dynamic.get("high_risk_count", 0)
     uncertainty_penalty = min(0.20, dynamic_count * 0.02 + high_risk_count * 0.03)
 
-    # Tool boost (if enhanced tools available)
+    def _norm_rel_path(p: Any) -> str:
+        s = str(p or "").replace("\\", "/")
+        while s.startswith("./"):
+            s = s[2:]
+        return s
+
+    # Tool boost: grant ONLY when enhanced tool ran with project-grounded evidence (F-13)
     tool_boost = 0.0
     for tool_name, tool_info in enhanced_tools.items():
-        if tool_info.get("available", False):
-            tool_boost += tool_info.get("confidence_boost", 0.0)
+        if not isinstance(tool_info, dict) or tool_name.startswith("_"):
+            continue
+        if not tool_info.get("available", False):
+            continue
+        if not tool_info.get("executed", False):
+            continue
+        ev_paths = [_norm_rel_path(p) for p in (tool_info.get("evidence_paths") or []) if p]
+        if scanned_paths is not None:
+            norm_scanned = {_norm_rel_path(p) for p in scanned_paths}
+            if not any(ep in norm_scanned for ep in ev_paths):
+                continue
+        elif not ev_paths and not tool_info.get("evidence_matched", False):
+            continue
+        tool_boost += tool_info.get("confidence_boost", 0.0)
     tool_boost = min(0.15, tool_boost)  # Cap tool boost at 0.15
 
     # Final confidence
@@ -1779,7 +1832,14 @@ def run_p1_discovery(
     # Layer 3: Dynamic Route Detection
     layer3_dynamic = discover_layer3_dynamic(project_root, files)
 
-    # Calculate confidence
+    # Calculate confidence grounded only to readable non-symlink project files
+    scanned_paths = {
+        str(f.get("path", ""))
+        for f in files
+        if isinstance(f, dict)
+        and f.get("path")
+        and _safe_read_code_file(project_root / str(f["path"]), project_root) is not None
+    }
     coverage_confidence = calculate_coverage_confidence(
         layer1_routes,
         layer1_configs,
@@ -1787,6 +1847,7 @@ def run_p1_discovery(
         layer2_imports,
         layer3_dynamic,
         enhanced_tools,
+        scanned_paths=scanned_paths,
     )
 
     # Generate module inventory suggestions (P1-GAP-02, P1-GAP-03)
@@ -1801,17 +1862,23 @@ def run_p1_discovery(
     all_frameworks.update(layer1_routes.get("frameworks", []))
     all_frameworks.update(layer2_imports.get("frameworks", []))
 
-    # Collect entry types discovered
+    # Collect normalized canonical entry types discovered from code vs docs
     entry_types_discovered = set()
     for route in layer1_routes.get("discoveries", []):
-        entry_type = LAYER1_ROUTE_PATTERNS.get(route.get("pattern_type", ""), {}).get("entry_type")
-        if entry_type:
-            entry_types_discovered.add(entry_type)
-        else:
-            entry_types_discovered.add("rest_api")  # Default for standard routes
+        raw_et = LAYER1_ROUTE_PATTERNS.get(route.get("pattern_type", ""), {}).get("entry_type") or "rest_api"
+        entry_types_discovered.add(ENTRY_TYPE_CANONICAL_MAP.get(raw_et, raw_et))
+
+    doc_evidence = sorted(
+        f.get("path", "") for f in files
+        if isinstance(f, dict) and str(f.get("extension", "")).lower() in {".md", ".rst", ".txt"}
+    )
+    code_evidence = sorted(
+        f.get("path", "") for f in files
+        if isinstance(f, dict) and str(f.get("extension", "")).lower() in {".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".java", ".go", ".rb"}
+    )
 
     return {
-        "schema_version": "3.2.0",
+        "schema_version": "3.3.0",
         "discovery_timestamp": datetime.now().isoformat(),
         "enhanced_tools": enhanced_tools,
         "layer1_deterministic": {
@@ -1825,6 +1892,12 @@ def run_p1_discovery(
         "layer3_dynamic_indicators": layer3_dynamic,
         "module_suggestions": module_suggestions,  # NEW: Module ID + security_level suggestions
         "coverage_confidence": coverage_confidence,
+        "evidence_provenance": {
+            "doc_files": doc_evidence[:50],
+            "code_files": code_evidence[:100],
+            "doc_count": len(doc_evidence),
+            "code_count": len(code_evidence),
+        },
         "summary": {
             "total_routes_discovered": layer1_routes.get("count", 0),
             "config_files_found": layer1_configs.get("count", 0),
@@ -1834,7 +1907,7 @@ def run_p1_discovery(
             "overall_confidence": coverage_confidence["overall_confidence"],
             "has_openapi": layer1_configs.get("has_openapi", False),
             "suggested_modules_count": module_suggestions.get("total_modules", 0),
-            "entry_types_discovered": list(entry_types_discovered),
+            "entry_types_discovered": sorted(entry_types_discovered),
         },
     }
 

@@ -15,18 +15,20 @@ description: |
   writing tests, CI/CD setup, or debugging errors.
 ---
 
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
-> **Note**: All relative paths in this skill are relative to `SKILL_PATH` / `CLAUDE_SKILL_DIR` (the directory containing this SKILL.md file). Use `${SKILL_PATH:-$CLAUDE_SKILL_DIR}` in Bash commands for cross-runtime compatibility.
-
-# Threat Modeling Skill v3.2.0 (20260512a)
+# Threat Modeling Skill v3.3.0 (20261130b)
 
 AI-native automated software risk analysis skill. LLM-driven, Code-First approach for comprehensive security risk assessment, threat modeling, security testing, penetration testing, and compliance checking.
+
+Paths: commands below use `${CLAUDE_SKILL_DIR}` (expanded at load time by Claude Code). On Codex, Antigravity CLI (`agy`), in referenced files, and after compaction, resolve `${CLAUDE_SKILL_DIR}` to the directory containing this loaded `SKILL.md`; "Bash" means the host shell. Only the skill-loading read of `SKILL.md` precedes `S-Init`; read this file and each reference (`WORKFLOW.md`, `phases/P1..P8R.md`, `assets/contracts/data-model.yaml`) to its end (`agy` caps single reads at 46,080 bytes; `phases/P2-DFD-ANALYSIS.md` and `assets/contracts/data-model.yaml` exceed that limit).
+
+After a compaction: Read `Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml`, `_session.yaml`, and `Risk_Assessment_Report/.phase_working/_session_meta.yaml` first, re-read this `SKILL.md` in full so paths, gates, and mirror rules stay in context, reconcile the host task list if mirrored, and resume from the saved TESM + workflow phase (`S1..S4`, `P1..P8`).
 
 ## Version Banner
 
 ```
-━━━ 🛡️ Threat Modeling Skill v3.2.0 (20260512a) ━━━
+━━━ 🛡️ Threat Modeling Skill v3.3.0 (20261130b) ━━━
 ```
 
 ## Command Line Flags
@@ -37,87 +39,53 @@ AI-native automated software risk analysis skill. LLM-driven, Code-First approac
 | `--lang=xx` | Set output language (en, zh, ja, ko, es, fr, de, pt, ru) | Auto-detect |
 | `--detailed` | Auto-trigger P8R (detailed per-VR analysis reports) after P8 completes | OFF |
 
-**Usage Examples**:
-```bash
-# Default mode - 11 deliverable files only
-/threat-model @my-project
+Usage: `/threat-model @my-project [--debug] [--lang=zh] [--detailed]`
 
-# Debug mode - all internal files published
-/threat-model @my-project --debug
+---
 
-# Chinese output with debug
-/threat-model @my-project --lang=zh --debug
+## S-Init
 
-# Generate detailed per-VR analysis reports after P8
-/threat-model @my-project --detailed
+- **S-Init a (Session + Queue)**: Run `python3 "${CLAUDE_SKILL_DIR}/scripts/phase_data.py" --init --project <PROJECT> --path . [--detailed] --root .` (creates `Risk_Assessment_Report/.phase_working/{SESSION_ID}/` and auto-seeds `task_queue.yaml` with `T-01..T-08`, or `T-01..T-09` with `--detailed`).
+- **S-Init b (Verify State)**: Run `python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --summary` to confirm active queue and DAG dependencies.
+- **S-Init c (Conditional Host Mirror)**: Follow **Task Surface Sync** below only if your current tool definitions include a complete host task-list interface.
 
-# Full options
-/threat-model @my-project --detailed --debug --lang=zh
-```
+## Task Surface Sync (TESM ↔ Host Task UI)
+
+`task_state.py` YAML is the single source of truth; a host task list is a view of it, kept only where the host offers one (`WORKFLOW.md` "Host task list"; read it before mirroring).
+
+- **Capability**: mirror only when the tool definitions in your current context include a task-list interface with every tool its procedure needs (`TaskCreate` + `TaskUpdate` + `TaskList`; or `TodoWrite`; or Codex's `update_plan`; or agy's `update_steps`; `manage_task` and `TaskStop` are not task lists). A tool the host lists by name as deferred, with its schema not yet loaded, counts as offered: load its schema with the host's tool-search call (Claude Code: `ToolSearch` with `select:TaskCreate,TaskUpdate,TaskList`) before its first call, and never call it unloaded. Loading a schema is not a probe. Never call an absent tool to find out. A call answered "no such tool", "disabled" or a permission refusal ends the mirror: do not retry it for later tasks or through a subagent. After a resume or a compaction, look at the tool definitions again.
+- **Ownership**: a `TaskCreate` carries the subject `T-NN [<session-id>] <description>`, `TESM: <abs task_queue.yaml>` on line 1 of description and an `activeForm` (e.g. `S3 executing: Analyzing P2 data flows`); change or delete only an entry you can show is this session's (subject and TESM path); leave any other alone.
+- **When**: once a transition is saved (exit 0, or `phase_state` saved), mirror it (start → `in_progress`, complete → `completed` or `update_steps`'s `done`; also after S-Init c, `--set-phase`, pause, block, unblock and skip). **Update-before-dispatch**: when mirroring, mark the ACTIVE task `in_progress` before long-running work (a subagent, a Skill, Bash > 5s). Reconcile (with the Task tools: a lone `TaskList` call first, then create what is missing but never a SKIPPED task, and correct each status) after S-Init c, after a resume or compaction, and before the final report.
+- **No usable tool**: TESM alone is the record; at the final summary say once, with the reason, that the host task list was not kept in step (if it stopped midway: earlier entries may be stale).
+- **Single writer**: only the Lead runs `task_state.py` / `phase_data.py` and the mirror; parallel sub-agents (e.g. P2 traversal workers, P4 reviewers) return results to the Lead, which records them. Each command that writes locks its state file, so concurrent writes are serialized instead of lost; read-only queries (`--summary`, `--next`, `--query`, `--verify`) take no write lock. The order of transitions is still the Lead's to decide.
 
 ---
 
 ## ⚠️ CRITICAL: Data vs Report Separation
 
-> **PRINCIPLE**: Markdown is for reports (human-readable), YAML is for data (machine-readable). They MUST be separated!
+> **PRINCIPLE**: Markdown is for reports (human-readable), YAML is for data (machine-readable). Writing reports AFTER YAML is MANDATORY!
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│  DUAL OUTPUT MODEL - Each phase produces TWO files:                 │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  1. DATA FILE (.yaml) - PRIMARY                                     │
-│     • Written FIRST                                                  │
-│     • Structured, machine-readable                                   │
-│     • Used by NEXT phase as input                                    │
-│     • Path: .phase_working/{SESSION_ID}/data/P{N}_*.yaml            │
-│                                                                      │
-│  2. REPORT FILE (.md) - SECONDARY                                   │
-│     • Written AFTER data file                                        │
-│     • Human-readable, formatted                                      │
-│     • For review and documentation                                   │
-│     • Path: .phase_working/{SESSION_ID}/reports/P{N}-*.md           │
-│                                                                      │
-│  ❌ FORBIDDEN: Reading .md files for data extraction                │
-│  ❌ FORBIDDEN: Embedding data as yaml blocks inside .md AS SOURCE   │
-│  ✅ ALLOWED: YAML blocks in .md for schema documentation/examples   │
-│  ✅ REQUIRED: Data flows via .yaml files only                       │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
-```
+| Output Layer | Format & Order | Purpose | Path |
+|---|---|---|---|
+| **1. DATA (PRIMARY)** | `.yaml` written FIRST | Structured machine-readable phase input (`FORBIDDEN`: scraping `.md` prose/tables as YAML; fenced ```` ```yaml:{block} ```` extraction via `--phase-end` supported) | `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P{N}_*.yaml` |
+| **2. REPORT (SECONDARY)** | `.md` written AFTER `.yaml` | Human-readable review & deliverables (illustrative YAML or fenced ```` ```yaml:{block} ```` blocks only) | `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P{N}-*.md` |
 
 ---
 
 ## §1 Execution Model
 
-**Mode**: Full Assessment Only - All 8 phases executed sequentially.
-
-```
-Phase 1 ──► Phase 2 ──► Phase 3 ──► Phase 4 ──► Phase 5 ──► Phase 6 ──► Phase 7 ──► Phase 8
-   │            │            │            │            │            │            │
-   ▼            ▼            ▼            ▼            ▼            ▼            ▼
-P1.yaml ──► P2.yaml ──► P3.yaml ──► P4.yaml ──► P5.yaml ──► P6.yaml ──► P7.yaml ──► P8.yaml
-```
-
-**Rules**:
-1. Phases execute strictly in order (1→8)
-2. Each phase reads previous phase's YAML, writes its own YAML
-3. Each phase also writes a human-readable .md report
-4. Validation runs on YAML files, not .md files
-5. Phase 6 = Risk Validation (NOT mitigation)
-6. Phase 7 = Mitigation Planning (AFTER validation)
+**Mode**: Full Assessment Only — P1→P8 executed sequentially, synchronized with TESM step FSM (`S1-THINKING` → `S2-PLANNING` → `S3-EXECUTING` → `S4-REFLECTING`) per phase.
 
 **Phase Gate Protocol**:
-```
-FOR each phase N in [1..8]:
-    1. Read: @phases/P{N}-*.md (instructions)
-    2. Read: .phase_working/{SESSION_ID}/data/P{N-1}_*.yaml (input, except P1)
-    3. Execute analysis per phase instructions
-    4. Write: .phase_working/{SESSION_ID}/data/P{N}_*.yaml (PRIMARY output)
-    5. Write: .phase_working/{SESSION_ID}/reports/P{N}-*.md (SECONDARY output)
-    6. Validate: python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --phase-end --phase N --root .
-    7. IF exit != 0: Fix YAML and rewrite, re-run --phase-end
-    8. IF exit == 0: Update session meta, continue to N+1
+```text
+FOR N in [1..8] (and P8R if --detailed):
+  1. Task start: task_state.py --start --id T-0N --state .../task_queue.yaml (+ --set-phase S1-THINKING -> S2-PLANNING -> S3-EXECUTING)
+  2. Read: ${CLAUDE_SKILL_DIR}/phases/P{N}-*.md (read to end!) + previous YAML data/P{N-1}_*.yaml
+  3. Write PRIMARY:  Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P{N}_*.yaml
+  4. Write SECONDARY: Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P{N}-*.md
+  5. Gate: python3 ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --phase-end --phase N --session-id {SESSION_ID} --root .
+  6. IF exit != 0: keep phase cursor fixed, resolve blocking issues, re-run --phase-end (use task_state.py --reopen --phase N when replaying changed DONE phases; phase_data.py --p8r-open for late P8R)
+  7. IF exit == 0: task_state.py --set-phase S4-REFLECTING -> --complete --id T-0N (mirror if enabled), advance to N+1
 ```
 
 ---
@@ -126,100 +94,29 @@ FOR each phase N in [1..8]:
 
 ### Output Modes
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│  OUTPUT MODES - Control what files are generated                    │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  DEFAULT MODE (Production)                                          │
-│  ─────────────────────────────────────────────────────────────────  │
-│  Only user-deliverable files are published:                         │
-│  ✅ 4 Required Reports (RISK-ASSESSMENT, INVENTORY, MITIGATION,    │
-│                         PENETRATION-TEST-PLAN)                      │
-│  ✅ 7 Phase Reports (P1-P7-*.md) for audit trail                    │
-│  ❌ .phase_working/ - NOT published (kept internally)               │
-│  ❌ YAML data files - NOT published                                 │
-│  ❌ EVALUATION-REPORT.md - NOT published                            │
-│                                                                      │
-│  DEBUG MODE (--debug flag)                                          │
-│  ─────────────────────────────────────────────────────────────────  │
-│  All files are published including internal data:                   │
-│  ✅ All default mode outputs                                        │
-│  ✅ .phase_working/{SESSION_ID}/data/*.yaml - Published             │
-│  ✅ P5_knowledge_base_queries.yaml - Published                      │
-│  ✅ P8_coverage_validation.yaml - Published                         │
-│  ✅ EVALUATION-REPORT.md - Published                                │
-│                                                                      │
-│  Usage: /threat-model @project --debug                              │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
-```
+| Mode | Published Deliverables | Internal Data (`Risk_Assessment_Report/.phase_working/`) |
+|---|---|---|
+| **Default** | 4 required reports (`RISK-ASSESSMENT`, `RISK-INVENTORY`, `MITIGATION-MEASURES`, `PENETRATION-TEST-PLAN`) + 7 phase reports (`P1..P7-*.md`) | Kept internal (`_session.yaml`, `task_queue.yaml`, `data/*.yaml`, `reports/*.md`) |
+| **`--debug`** | All 8 reports (`+ ARCHITECTURE-ANALYSIS`, `DFD-DIAGRAM`, `COMPLIANCE-REPORT`, `ATTACK-PATH-VALIDATION`) + 7 phase reports + `EVALUATION-REPORT.md` | Published with `data/*.yaml`, `P5_knowledge_base_queries.yaml`, `P8_coverage_validation.yaml` |
 
 ### Directory Structure
 
-**Default Mode** (11 files published):
-```
-{PROJECT_ROOT}/
-└── Risk_Assessment_Report/
-    ├── {PROJECT}-RISK-ASSESSMENT-REPORT.md    ← Required (P8)
-    ├── {PROJECT}-RISK-INVENTORY.md            ← Required (P6)
-    ├── {PROJECT}-MITIGATION-MEASURES.md       ← Required (P7)
-    ├── {PROJECT}-PENETRATION-TEST-PLAN.md     ← Required (P6)
-    ├── P1-PROJECT-UNDERSTANDING.md            ← Phase reports
-    ├── P2-DFD-ANALYSIS.md
-    ├── P3-TRUST-BOUNDARY.md
-    ├── P4-SECURITY-DESIGN-REVIEW.md
-    ├── P5-STRIDE-THREATS.md
-    ├── P6-RISK-VALIDATION.md
-    ├── P7-MITIGATION-PLAN.md
-    ├── detailed/                              ← P8R only (--detailed flag)
-    │   ├── VR-001-{title-slug}.md
-    │   └── ...
-    └── html/                                  ← HTML output (report_generator.py)
-        ├── index.html
-        ├── {PROJECT}-RISK-ASSESSMENT-REPORT.html
-        ├── ...
-        └── detailed/
-            └── VR-001-{slug}.html
-```
-
-**Debug Mode** (--debug, full structure):
-```
-{PROJECT_ROOT}/
-└── Risk_Assessment_Report/
-    ├── {PROJECT}-RISK-ASSESSMENT-REPORT.md    ← Main report (from P8)
-    ├── {PROJECT}-RISK-INVENTORY.md            ← From P6 YAML
-    ├── {PROJECT}-MITIGATION-MEASURES.md       ← From P7 YAML
-    ├── {PROJECT}-PENETRATION-TEST-PLAN.md     ← From P6 YAML
-    ├── {PROJECT}-ARCHITECTURE-ANALYSIS.md     ← From P1-P3 YAML
-    ├── {PROJECT}-DFD-DIAGRAM.md               ← From P2 YAML
-    ├── {PROJECT}-COMPLIANCE-REPORT.md         ← From P4+P7 YAML
-    ├── {PROJECT}-ATTACK-PATH-VALIDATION.md    ← From P6 YAML
-    ├── P1-PROJECT-UNDERSTANDING.md            ← Published phase reports
-    ├── P2-DFD-ANALYSIS.md
-    ├── P3-TRUST-BOUNDARY.md
-    ├── P4-SECURITY-DESIGN-REVIEW.md
-    ├── P5-STRIDE-THREATS.md
-    ├── P6-RISK-VALIDATION.md
-    ├── EVALUATION-REPORT.md                   ← DEBUG ONLY
-    └── .phase_working/                        ← DEBUG ONLY
-        ├── _sessions_index.yaml               ← Multi-session index (optional)
-        └── {SESSION_ID}/                      ← Session isolated directory
-            ├── _session_meta.yaml             ← Session state
-            ├── data/                          ← STRUCTURED DATA
-            │   ├── P1_project_context.yaml
-            │   ├── P2_dfd_elements.yaml
-            │   ├── P3_boundary_context.yaml
-            │   ├── P4_security_gaps.yaml
-            │   ├── P5_threat_inventory.yaml
-            │   ├── P5_knowledge_base_queries.yaml  ← KB transparency
-            │   ├── P6_validated_risks.yaml
-            │   ├── P7_mitigation_plan.yaml
-            │   ├── P8_report_manifest.yaml
-            │   └── P8_coverage_validation.yaml     ← Coverage metrics
-            ├── reports/                       ← WORKING REPORTS
-            │   └── (phase reports during execution)
-            └── data/P8R_manifest.yaml         ← P8R manifest (--detailed only)
+```text
+{PROJECT_ROOT}/Risk_Assessment_Report/
+├── {PROJECT}-RISK-ASSESSMENT-REPORT.md       ← Required (P8); DEBUG adds ARCHITECTURE-ANALYSIS, DFD-DIAGRAM,
+├── {PROJECT}-RISK-INVENTORY.md               ← Required (P6)     COMPLIANCE-REPORT, ATTACK-PATH-VALIDATION
+├── {PROJECT}-MITIGATION-MEASURES.md          ← Required (P7)
+├── {PROJECT}-PENETRATION-TEST-PLAN.md        ← Required (P6)
+├── P1-PROJECT-UNDERSTANDING.md .. P7-MITIGATION-PLAN.md  ← Published phase reports
+├── [--detailed] detailed/VR-001-{slug}.md    ← Per-VR detailed reports (P8R)
+├── [--debug] EVALUATION-REPORT.md            ← Internal evaluation summary
+├── html/{index.html, *.html, detailed/}      ← HTML batch output (report_generator.py)
+└── .phase_working/                           ← Internal state (published only with --debug)
+    ├── _session_meta.yaml                    ← Global active/completed session index
+    └── {SESSION_ID}/
+        ├── {_session.yaml, task_queue.yaml}
+        ├── data/P{1..8,P8R}_*.yaml           ← PRIMARY machine-readable phase artifacts (+ P5/P8 aux YAMLs)
+        └── reports/P{1..8}-*.md              ← Working phase reports before final publish
 ```
 
 ### Naming Convention
@@ -235,25 +132,15 @@ FOR each phase N in [1..8]:
 ### Session Metadata
 
 ```yaml
-# .phase_working/{SESSION_ID}/_session_meta.yaml
-schema_version: "3.2.0 (20260512a)"
-session_id: "OPEN-WEBUI_20260130_143022"  # {PROJECT}_{YYYYMMDD_HHMMSS}
+# File: Risk_Assessment_Report/.phase_working/{SESSION_ID}/_session.yaml
+# Global index: Risk_Assessment_Report/.phase_working/_session_meta.yaml
+schema_version: "3.3.0"
+session_id: "OPEN-WEBUI_20260130_143022"
 project_name: "OPEN-WEBUI"
 project_path: "/path/to/project"
-started_at: "ISO8601 timestamp"
-language: "en"
-skill_version: "3.2.0 (20260512a)"
-
-phases:
-  P1:
-    status: "completed"
-    started_at: "2026-01-30T10:00:00Z"
-    completed_at: "2026-01-30T10:30:00Z"
-    data_file: "data/P1_project_context.yaml"
-    report_file: "reports/P1-PROJECT-UNDERSTANDING.md"
-  P2:
-    status: "in_progress"
-    # ...
+skill_version: "3.3.0 (20261130b)"
+current_phase: 1
+phases_completed: []
 ```
 
 ---
@@ -314,40 +201,11 @@ All threats from P5 must be accounted for in P6 (no threat loss).
 
 > See @knowledge/ for complete reference materials (~11 MB, 113 files).
 
-### Three Knowledge Sets
+1. **Security Control Set** (What to do): 16 Security Domains (`AUTHN`, `AUTHZ`, `INPUT`, ...), Control Sets (18 files, 107 controls), OWASP (74 items), Compliance (14 frameworks).
+2. **Threat Pattern Set** (What to know): CWE (974), CAPEC (615), ATT&CK (835), CVE/KEV (323K+).
+3. **Verification Set** (How to test): WSTG (109), MASTG (92), ASVS (345).
 
-1. **Security Control Set** (What to do)
-   - 16 Security Domains (AUTHN, AUTHZ, INPUT, etc.)
-   - Control Sets (18 files, 107 controls)
-   - OWASP References (74 items)
-   - Compliance Frameworks (14 frameworks)
-
-2. **Threat Pattern Set** (What to know)
-   - CWE Weaknesses (974)
-   - CAPEC Attack Patterns (615)
-   - ATT&CK Techniques (835)
-   - CVE/KEV Vulnerabilities (323K+)
-
-3. **Verification Set** (How to test)
-   - WSTG Tests (121)
-   - MASTG Tests (206)
-   - ASVS Requirements (345)
-
-### Security Principles (11)
-
-| Code | Principle | Definition |
-|------|-----------|------------|
-| DID | Defense in Depth | Multiple independent security controls |
-| LP | Least Privilege | Minimum permissions required |
-| ZT | Zero Trust | Never trust, always verify |
-| FS | Fail Secure | Default to secure state on error |
-| SOD | Separation of Duties | Critical ops require multiple parties |
-| SBD | Secure by Default | Default config is secure |
-| CM | Complete Mediation | Every access verified |
-| EOM | Economy of Mechanism | Simple, auditable mechanisms |
-| OD | Open Design | Security not dependent on secrecy |
-| IV | Input Validation | All input validated |
-| LA | Least Agency | Limit AI agent autonomy |
+- **11 Security Principles**: `DID` (Defense in Depth), `LP` (Least Privilege), `ZT` (Zero Trust), `FS` (Fail Secure), `SOD` (Separation of Duties), `SBD` (Secure by Default), `CM` (Complete Mediation), `EOM` (Economy of Mechanism), `OD` (Open Design), `IV` (Input Validation), `LA` (Least Agency — limit AI agent autonomy).
 
 ### STRIDE Categories
 
@@ -364,31 +222,12 @@ All threats from P5 must be accounted for in P6 (no threat loss).
 
 ## §5 Knowledge Base Queries
 
-### kb Wrapper Usage
-
 ```bash
-# Resolve skill path (works in Claude Code, Codex CLI, and manual testing)
-SKILL_PATH=${SKILL_PATH:-${CLAUDE_SKILL_DIR:-$(bash skill_path.sh)}}
-
-# STRIDE queries
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --stride spoofing
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --stride-controls S
-
-# CWE queries
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --cwe CWE-89
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --full-chain CWE-89
-
-# Attack patterns
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --capec CAPEC-89
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --attack-technique T1078
-
-# Verification tests
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --stride-tests S
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --wstg-category ATHN
-
-# LLM/AI extensions
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --all-llm
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --ai-component
+KB="${CLAUDE_SKILL_DIR}/kb"  # unified_kb_query.py accepts --kb-path PATH to override DB location
+"$KB" --stride spoofing && "$KB" --stride-controls S && "$KB" --cwe CWE-89
+"$KB" --full-chain CWE-89 && "$KB" --capec CAPEC-89 && "$KB" --attack-technique T1078
+"$KB" --stride-tests S && "$KB" --wstg-category ATHN
+"$KB" --all-llm && "$KB" --ai-component llm_inference_service
 ```
 
 ---
@@ -408,32 +247,9 @@ Supported: en, zh, ja, ko, es, fr, de, pt, ru
 
 ## §7 Progressive Context Loading
 
-This skill uses progressive disclosure:
-
-1. **Always Loaded**: This file (SKILL.md) - ~5.5K tokens
-2. **Session Start**: @WORKFLOW.md - ~4.8K tokens
-3. **Per Phase**: @phases/P{N}-*.md - ~4K-10K tokens each (varies by phase)
-
-Total per-phase context: ~12K-18K tokens per phase (vs 30K monolithic)
-
-**Loading Pattern**:
-```
-Session Start:
-  1. Load SKILL.md (global rules)
-  2. Load WORKFLOW.md (orchestration)
-  3. Create 8 phase todos
-
-Per Phase:
-  1. Read @phases/P{N}-*.md
-  2. Execute phase instructions
-  3. Write to .phase_working/{SESSION_ID}/reports/P{N}-*.md
-  4. Run: python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --phase-end --phase N --root .
-
-Post-P8 (Optional):
-  1. If --detailed flag OR user confirms: Load @phases/P8R-DETAILED-REPORT.md
-  2. Generate per-VR detailed analysis reports
-  3. Write to Risk_Assessment_Report/detailed/VR-{NNN}-{slug}.md
-```
+1. **Always Loaded**: `SKILL.md` + `WORKFLOW.md` (orchestration & Host task list) at session start (`S-Init a/b/c`).
+2. **Per Phase**: Load `${CLAUDE_SKILL_DIR}/phases/P{N}-*.md` on entry; write `data/P{N}_*.yaml` then `reports/P{N}-*.md`; gate via `--phase-end`.
+3. **Post-P8 (Optional)**: With `--detailed` or confirmation, load `${CLAUDE_SKILL_DIR}/phases/P8R-DETAILED-REPORT.md`.
 
 ---
 
@@ -441,44 +257,26 @@ Post-P8 (Optional):
 
 | Path | Purpose |
 |------|---------|
-| @WORKFLOW.md | Orchestration contracts, phase gates |
+| @WORKFLOW.md | Orchestration contracts, phase gates, Host task list |
 | @phases/P{1-8}-*.md | Phase-specific instructions |
 | @assets/contracts/data-model.yaml | Entity schemas |
 | @knowledge/security-design.yaml | 16 security domains |
 | @knowledge/security-principles.yaml | 11 security principles |
 | @knowledge/sast-rules.yaml | SAST tool configs and STRIDE mappings |
+| @scripts/task_state.py | TESM step FSM (`S1..S4`) & locked `task_queue.yaml` manager |
 | @scripts/module_discovery.py | P1 three-layer module discovery |
-| @scripts/phase_data.py | Phase validation and extraction |
+| @scripts/phase_data.py | Phase validation, session management, coverage checks |
 | @scripts/unified_kb_query.py | Knowledge base queries |
 | @scripts/report_generator.py | MD→HTML batch converter |
 | @phases/P8R-DETAILED-REPORT.md | Optional per-VR detailed reports |
-| @docs/REPORT-DESIGN.md | v3.0.3+ report enhancement design |
-| @skill_path.sh | SKILL_PATH resolution helper |
+| @docs/TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md | v3.3.0 architecture & tri-host task mirror design |
+| @skill_path.sh | POSIX skill directory resolution helper |
 
 ---
 
 ## §9 Quick Start
 
-```bash
-# 1. Start new session (default mode - 11 deliverable files)
-/threat-model @my-project
-
-# 2. With debug mode (all internal files published)
-/threat-model @my-project --debug
-
-# 3. Session execution:
-#    - Claude loads SKILL.md + WORKFLOW.md automatically
-#    - For each phase N (1-8): Read → Execute → Write → Validate
-#    - Generate final reports in Risk_Assessment_Report/
-```
-
-### Output Summary
-
-| Mode | Files Published | Use Case |
-|------|-----------------|----------|
-| Default | 11 (4 required + 7 phase reports) | Production delivery |
-| `--detailed` | 11 + per-VR detailed reports | Comprehensive assessment |
-| `--debug` | 11 + YAML data + evaluation | Development, audit |
+Invoke `/threat-model @my-project` (`--detailed` for P8R per-VR reports, `--debug` for YAML + coverage artifacts, `--lang=zh` for Chinese). Run `S-Init a/b/c`, load `WORKFLOW.md`, then execute `P1..P8` sequentially into `Risk_Assessment_Report/`.
 
 ---
 

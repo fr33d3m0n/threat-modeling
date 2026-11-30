@@ -1,10 +1,10 @@
-<!-- Threat Modeling Skill | Version 3.1.0 (20260313a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # STRIDE Skill Set 综合架构与工作流指南
 
-**版本**: 3.1.0
-**日期**: 2026-01-04 (updated 2026-03-13)
-**状态**: Production - v3.1.0
+**版本**: 3.3.0
+**日期**: 2026-01-04 (updated 2026-11-30)
+**状态**: Production - v3.3.0
 
 ---
 
@@ -105,7 +105,7 @@
 │  ║                                    ▼ 验证                                      ║  │
 │  ║  ┌─────────────────────────────────────────────────────────────────────────┐  ║  │
 │  ║  │ L3: 安全验证知识层 (Security Verification Layer)                         │  ║  │
-│  ║  │     数据源: OWASP WSTG (121), MASTG (206), ASVS (345)                    │  ║  │
+│  ║  │     数据源: OWASP WSTG (109), MASTG (92), ASVS (345)                     │  ║  │
 │  ║  │     存储: security_kb.sqlite (wstg_test, mastg_test, asvs_requirement)   │  ║  │
 │  ║  │     用途: Phase 6 风险验证的测试方法                                     │  ║  │
 │  ║  └─────────────────────────────────────────────────────────────────────────┘  ║  │

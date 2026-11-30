@@ -1,4 +1,4 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # Phase 5: STRIDE Threat Analysis
 
@@ -67,14 +67,14 @@ Apply STRIDE analysis to every DFD element, generate complete threat inventory
 **Step 1: Read Upstream Data** (BLOCKING - MUST execute)
 ```bash
 # Read P2/P3/P4 YAML data
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 3 --summary --root .
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 4 --type gaps --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 3 --summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 4 --type gaps --root .
 
 # Or read directly
-cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
-cat .phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
-cat .phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
 ```
 ⛔ If any upstream YAML does not exist or is invalid → STOP and return to complete upstream Phase
 
@@ -98,15 +98,15 @@ cat .phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
 
 ⛔ PLANNING CHECK
 - Sub-tasks decomposed? [YES/NO]
-- Ready to TaskCreate? [YES/NO]
+- Ready to enter S3-EXECUTING (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-05`)? [YES/NO]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-**Step 3**: ⚠️ `TaskCreate` ALL sub-tasks before implementation (MANDATORY).
+**Step 3**: Confirm the phase sub-tasks in the execution plan and transition TESM to `S3-EXECUTING` (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-05`); mirror on the host task list only per `SKILL.md` "Task Surface Sync".
 
 **Step 4: Multi-Perspective Parallel Analysis** (RECOMMENDED)
 
-Launch 4 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `model: "opus"`). Each applies STRIDE to ALL DFD elements from its unique angle. Each receives P2-P4 data + its perspective prompt:
+Launch 4 `‖` sub-agents via the host's parallel sub-agent tool (read-only workers return results to the Lead single writer). Each applies STRIDE to ALL DFD elements from its unique angle. Each receives P2-P4 data + its perspective prompt:
 
 **‖ Architecture Perspective**: "Apply STRIDE to all DFD elements from an architecture viewpoint. Focus: threats from architectural design decisions, component interaction patterns, trust boundary violations, defense-in-depth gaps, systemic/structural weaknesses."
 
@@ -119,18 +119,18 @@ Launch 4 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `
 **Merge**: Union of all T-{STRIDE}-{Element}-{Seq} → deduplicate by element+category → keep highest severity → union of unique CWE/CAPEC/ATT&CK mappings.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-### ⚡ EXECUTION — TaskUpdate(in_progress) → Execute → Verify → TaskUpdate(completed) | Fail → Retry 3x → CHECKPOINT
+### ⚡ EXECUTION — S3-EXECUTING → Execute → Verify → S4-REFLECTING | Fail → Retry 3x → CHECKPOINT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 **Output Sequence** (CRITICAL):
-1. **Write YAML first**: `.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml`
-2. **Write MD after**: `.phase_working/{SESSION_ID}/reports/P5-STRIDE-THREATS.md`
+1. **Write YAML first**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml`
+2. **Write MD after**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P5-STRIDE-THREATS.md`
 
 **Key KB Queries**:
 ```bash
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --stride spoofing           # STRIDE category details
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --full-chain CWE-89         # Full chain: STRIDE→CWE→CAPEC→ATT&CK
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --cwe CWE-287               # Specific CWE details
+${CLAUDE_SKILL_DIR}/kb --stride spoofing           # STRIDE category details
+${CLAUDE_SKILL_DIR}/kb --full-chain CWE-89         # Full chain: STRIDE→CWE→CAPEC→ATT&CK
+${CLAUDE_SKILL_DIR}/kb --cwe CWE-287               # Specific CWE details
 ```
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -170,8 +170,8 @@ ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --cwe CWE-287               # Specific CWE d
 
 ### ⚠️ Dual Output (YAML first → MD second)
 
-1. **YAML** (PRIMARY): `.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml`
-2. **MD** (SECONDARY): `.phase_working/{SESSION_ID}/reports/P5-STRIDE-THREATS.md`
+1. **YAML** (PRIMARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml`
+2. **MD** (SECONDARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P5-STRIDE-THREATS.md`
 - **Input**: Read `P2_dfd_elements.yaml` + `P4_security_gaps.yaml` (❌ NOT .md reports)
 - ❌ Writing only .md without .yaml | ✅ .yaml is the authoritative data source
 
@@ -185,10 +185,10 @@ ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --cwe CWE-287               # Specific CWE d
 ### Validation Gate
 
 Phase 5 CANNOT complete until:
-1. `.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml` exists and is valid YAML
+1. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml` exists and is valid YAML
 2. Every DFD element has associated threats (per STRIDE matrix)
 3. Summary totals match threat list count
-4. `.phase_working/{SESSION_ID}/reports/P5-STRIDE-THREATS.md` exists
+4. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P5-STRIDE-THREATS.md` exists
 5. Element coverage verification shows 100% coverage
 
 ### Element Coverage Verification (CRITICAL)
@@ -382,9 +382,9 @@ element_coverage_verification:
 
 ## Input Context
 
-← P2: `dfd_elements` from `.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml`
-← P3: `boundary_context` from `.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml`
-← P4: `security_gaps` from `.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml`
+← P2: `dfd_elements` from `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml`
+← P3: `boundary_context` from `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml`
+← P4: `security_gaps` from `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml`
 
 ### ⚠️ MANDATORY: Query P2/P3/P4 Data Before Analysis
 
@@ -392,21 +392,21 @@ element_coverage_verification:
 
 ```bash
 # Step 1: Get P2 DFD elements (PRIMARY - REQUIRED for STRIDE)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
 
 # Step 2: Get P3 boundaries for severity amplification
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 3 --summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 3 --summary --root .
 
 # Step 3: Get P4 security gaps as threat triggers
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 4 --type gaps --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 4 --type gaps --root .
 ```
 
 **Or read YAML directly**:
 ```bash
 # PRIMARY sources - ALL REQUIRED
-cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
-cat .phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
-cat .phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
 ```
 
 **CRITICAL**: STRIDE analysis MUST cover ALL P2 DFD elements. Do NOT skip elements or generate threats from memory!
@@ -432,12 +432,12 @@ Apply STRIDE method systematically to ALL DFD elements, generating a complete th
 
 **Query Commands**:
 ```bash
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --stride spoofing           # STRIDE category details
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --stride tampering
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --full-chain CWE-89         # Complete chain: STRIDE→CWE→CAPEC→ATT&CK
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --all-llm                   # LLM-specific threats
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --cwe CWE-287               # Specific CWE details
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --full-chain CWE-287        # Full chain: STRIDE→CWE→CAPEC→ATT&CK
+${CLAUDE_SKILL_DIR}/kb --stride spoofing           # STRIDE category details
+${CLAUDE_SKILL_DIR}/kb --stride tampering
+${CLAUDE_SKILL_DIR}/kb --full-chain CWE-89         # Complete chain: STRIDE→CWE→CAPEC→ATT&CK
+${CLAUDE_SKILL_DIR}/kb --all-llm                   # LLM-specific threats
+${CLAUDE_SKILL_DIR}/kb --cwe CWE-287               # Specific CWE details
+${CLAUDE_SKILL_DIR}/kb --full-chain CWE-287        # Full chain: STRIDE→CWE→CAPEC→ATT&CK
 ```
 
 ### KB Enrichment Log (MANDATORY per GAP-4 Contract)

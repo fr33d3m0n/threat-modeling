@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
+# Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
 
 """
 Report Generator: Batch Markdown → HTML converter for threat modeling reports.
@@ -27,13 +27,17 @@ Usage:
     python report_generator.py --input /path/to/Risk_Assessment_Report --detailed
 """
 
-SCHEMA_VERSION = "3.2.0 (20260512a)"
+SCHEMA_VERSION = "3.3.0 (20261130b)"
 
 import argparse
+import os
 import re
 import sys
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
+import base64
+import hashlib
 import html as html_mod
 
 try:
@@ -44,9 +48,26 @@ except ImportError:
 
 
 # =============================================================================
-# Mermaid CDN URL
+# Mermaid CDN URL (pinned + SRI) & CSP Policy
 # =============================================================================
-MERMAID_CDN = "https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"
+MERMAID_CDN = "https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"
+MERMAID_SRI = "sha384-WmdflGW9aGfoBdHc4rRyWzYuAjEmDwMdGdiPNacbwfGKxBW/SO6guzuQ76qjnSlr"
+_MERMAID_INIT_JS = "mermaid.initialize({startOnLoad: true, theme: 'neutral', securityLevel: 'strict'});"
+_MERMAID_INIT_SHA256 = base64.b64encode(hashlib.sha256(_MERMAID_INIT_JS.encode("utf-8")).digest()).decode("ascii")
+REPORT_CSP = (
+    "default-src 'none'; "
+    "style-src 'unsafe-inline'; "
+    "img-src data: https:; "
+    "font-src 'self' data:; "
+    "script-src 'none';"
+)
+REPORT_CSP_MERMAID = (
+    "default-src 'none'; "
+    "style-src 'unsafe-inline'; "
+    "img-src data: https:; "
+    "font-src 'self' data:; "
+    f"script-src 'sha256-{_MERMAID_INIT_SHA256}' https://cdn.jsdelivr.net;"
+)
 
 
 # =============================================================================
@@ -332,60 +353,201 @@ a:hover { color: #555; }
 # Conversion Functions
 # =============================================================================
 
-def fix_toc_anchors(html: str) -> str:
-    """Add custom anchor IDs matching TOC href slugs to headings.
+_VOID_SAFE_TAGS = frozenset({"br", "hr", "img"})
+_ALLOWED_HTML_TAGS = frozenset({
+    "h1", "h2", "h3", "h4", "h5", "h6",
+    "p", "div", "span", "ul", "ol", "li",
+    "table", "thead", "tbody", "tr", "th", "td",
+    "pre", "code", "blockquote", "strong", "em", "b", "i",
+    "a", "hr", "br", "nav", "details", "summary", "img",
+    "sup", "sub", "del",
+})
+_VOID_SAFE_TAGS = frozenset({"hr", "br", "img"})
+_VOID_DROP_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+})
+_DROP_CONTENT_TAGS = frozenset({
+    "script", "iframe", "object", "embed", "form",
+    "meta", "base", "link", "style", "svg", "math",
+    "applet", "textarea", "noscript",
+})
+_SAFE_ATTRS_GLOBAL = frozenset({"id", "class", "title", "align", "colspan", "rowspan", "alt"})
+_SAFE_URI_ATTRS = frozenset({"href", "src", "xlink:href", "action", "formaction"})
+_SAFE_URI_RE = re.compile(r"^(?:https?:|mailto:|#|/(?!/)|\./|\.\./|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)$", re.IGNORECASE)
+_SAFE_RASTER_DATA_URI_RE = re.compile(r"^data:image/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$", re.IGNORECASE)
 
-    The markdown toc extension strips CJK chars from IDs, so we inject
-    additional <a> anchor tags with the full slug into each heading.
-    """
+
+def _assert_no_symlink_components(path: Path, allowed_root: Path | None = None) -> Path:
+    """Reject symlink components in path and optionally verify containment under allowed_root."""
+    raw = Path(os.path.abspath(str(path)))
+    cur = Path("/") if raw.is_absolute() else Path(".")
+    for part in raw.parts:
+        if part in ("", "/"):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink component rejected in report path: {cur}")
+    if allowed_root is not None:
+        real_root = allowed_root.resolve()
+        if not raw.resolve().is_relative_to(real_root):
+            raise ValueError(f"Path escapes allowed root {real_root}: {path}")
+    return raw
+
+
+def _safe_read_text(path: Path) -> str:
+    """Read UTF-8 file using O_NOFOLLOW when available to prevent symlink races."""
+    _assert_no_symlink_components(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _is_safe_uri(val: str, *, allow_raster_data: bool = False) -> bool:
+    stripped = re.sub(r"[\x00-\x20]+", "", val or "")
+    if not stripped or stripped.startswith("//"):
+        return False
+    lower = stripped.lower()
+    if lower.startswith(("javascript:", "vbscript:", "data:")):
+        if allow_raster_data and _SAFE_RASTER_DATA_URI_RE.fullmatch(stripped):
+            return True
+        return False
+    return bool(_SAFE_URI_RE.match(stripped))
+
+
+class _SafeHTMLSanitizer(HTMLParser):
+    """Allowlist HTML sanitizer that strips unsafe tags, attributes, and nested vectors inside <pre>/<code>."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.out: list[str] = []
+        self._drop_stack: list[str] = []
+
+    def _clean_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> str:
+        parts: list[str] = []
+        for k, v in attrs:
+            if not k:
+                continue
+            attr = k.lower()
+            if attr.startswith("on") or attr == "style":
+                continue
+            if attr in _SAFE_URI_ATTRS:
+                if tag not in {"a", "img"}:
+                    continue
+                val = v or ""
+                val = val if _is_safe_uri(val, allow_raster_data=(tag == "img" and attr == "src")) else "#"
+                parts.append(f'{attr}="{html_mod.escape(val, quote=True)}"')
+            elif attr in _SAFE_ATTRS_GLOBAL or (tag == "pre" and attr.startswith("data-")) or (tag == "img" and attr in {"width", "height"}):
+                parts.append(f'{attr}="{html_mod.escape(v or "", quote=True)}"')
+        return (" " + " ".join(parts)) if parts else ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _DROP_CONTENT_TAGS:
+            if t not in _VOID_DROP_TAGS:
+                self._drop_stack.append(t)
+            return
+        if self._drop_stack or t not in _ALLOWED_HTML_TAGS:
+            return
+        self.out.append(f"<{t}{self._clean_attrs(t, attrs)}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _DROP_CONTENT_TAGS or self._drop_stack or t not in _ALLOWED_HTML_TAGS:
+            return
+        self.out.append(f"<{t}{self._clean_attrs(t, attrs)}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _DROP_CONTENT_TAGS:
+            if t not in _VOID_DROP_TAGS and self._drop_stack and t in self._drop_stack:
+                while self._drop_stack:
+                    popped = self._drop_stack.pop()
+                    if popped == t:
+                        break
+            return
+        if self._drop_stack or t not in _ALLOWED_HTML_TAGS or t in _VOID_SAFE_TAGS:
+            return
+        self.out.append(f"</{t}>")
+
+    def handle_data(self, data: str) -> None:
+        if not self._drop_stack:
+            self.out.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if not self._drop_stack:
+            self.out.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if not self._drop_stack:
+            self.out.append(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        pass  # Strip raw HTML comments
+
+
+def sanitize_rendered_html(html_body: str) -> str:
+    """Allowlist-sanitize rendered Markdown HTML, including raw HTML nested inside <pre>/<code>."""
+    sanitizer = _SafeHTMLSanitizer()
+    sanitizer.feed(html_body)
+    sanitizer.close()
+    return "".join(sanitizer.out)
+
+
+def fix_toc_anchors(html: str) -> str:
+    """Add custom anchor IDs matching TOC href slugs to headings once per slug."""
     toc_targets = re.findall(r'href="#([^"]+)"', html)
+    seen_slugs: set[str] = set()
 
     for slug in toc_targets:
+        if slug in seen_slugs:
+            continue
+        seen_slugs.add(slug)
         num_match = re.match(r"^(\d+)", slug)
         if not num_match:
             continue
         num = num_match.group(1)
         pattern = rf'(<h2 id="[^"]*">)({re.escape(num)}\.\s)'
         match = re.search(pattern, html)
-        if match:
-            anchor = f'<a id="{slug}"></a>'
-            html = html.replace(match.group(0), f'{match.group(1)}{anchor}{match.group(2)}')
+        if match and f'id="{slug}"' not in match.group(0):
+            anchor = f'<a id="{html_mod.escape(slug, quote=True)}"></a>'
+            html = html.replace(match.group(0), f'{match.group(1)}{anchor}{match.group(2)}', 1)
 
     return html
 
 
 def apply_severity_badges(html: str) -> str:
-    """Replace severity keywords with colored badge spans."""
-    replacements = [
-        (r'\b(CRITICAL)\b', r'<span class="severity-critical">\1</span>'),
-        (r'\b(Critical)\b(?!\s*\()', r'<span class="severity-critical">\1</span>'),
+    """Replace severity keywords with colored badge spans in table cell text nodes only."""
+    badge_patterns = [
+        (r'(?<![<\w])\b(CRITICAL)\b', r'<span class="severity-critical">\1</span>'),
+        (r'(?<![<\w])\b(HIGH)\b', r'<span class="severity-high">\1</span>'),
+        (r'(?<![<\w])\b(MEDIUM)\b', r'<span class="severity-medium">\1</span>'),
+        (r'(?<![<\w])\b(LOW)\b', r'<span class="severity-low">\1</span>'),
     ]
-    # Only apply in table cells and specific contexts to avoid over-matching
-    # We do a targeted replacement in <td> elements
+
     def replace_in_td(m):
         td_content = m.group(0)
-        for pattern, repl in [
-            (r'(?<![<\w])\b(CRITICAL)\b', r'<span class="severity-critical">\1</span>'),
-            (r'(?<![<\w])\b(HIGH)\b', r'<span class="severity-high">\1</span>'),
-            (r'(?<![<\w])\b(MEDIUM)\b', r'<span class="severity-medium">\1</span>'),
-            (r'(?<![<\w])\b(LOW)\b', r'<span class="severity-low">\1</span>'),
-        ]:
-            td_content = re.sub(pattern, repl, td_content)
-        return td_content
+        parts = re.split(r"(<[^>]+>)", td_content)
+        for i, part in enumerate(parts):
+            if part and not part.startswith("<"):
+                for pattern, repl in badge_patterns:
+                    part = re.sub(pattern, repl, part)
+                parts[i] = part
+        return "".join(parts)
 
-    html = re.sub(r'<td>.*?</td>', replace_in_td, html, flags=re.DOTALL)
-    return html
+    return re.sub(r'<td>.*?</td>', replace_in_td, html, flags=re.DOTALL)
 
 
 def convert_mermaid_blocks(html: str) -> str:
-    """Convert fenced mermaid code blocks to Mermaid-renderable divs.
-
-    Looks for <pre><code class="language-mermaid">...</code></pre>
-    and converts them to <pre class="mermaid">...</pre> for client-side rendering.
-    """
+    """Convert fenced mermaid code blocks to Mermaid-renderable <pre class='mermaid'> elements."""
     pattern = r'<pre><code class="language-mermaid">(.*?)</code></pre>'
-    replacement = r'<pre class="mermaid">\1</pre>'
-    return re.sub(pattern, replacement, html, flags=re.DOTALL)
+
+    def _repl(m: re.Match) -> str:
+        body = m.group(1).replace("</pre>", "&lt;/pre&gt;").replace("<", "&lt;")
+        return f'<pre class="mermaid">{body}</pre>'
+
+    return re.sub(pattern, _repl, html, flags=re.DOTALL)
 
 
 def extract_title(html: str, fallback: str = "Security Report") -> str:
@@ -401,7 +563,8 @@ def extract_title(html: str, fallback: str = "Security Report") -> str:
 
 
 def build_sidebar_html(report_files: list[dict], current_file: str = "") -> str:
-    """Build sidebar navigation HTML from report file list."""
+    """Build sidebar navigation HTML with relative paths that work from root and nested detailed/ pages."""
+    prefix = "../" if current_file.startswith("detailed/") else ""
     main_reports = [r for r in report_files if not r.get("is_detailed")]
     detailed_reports = [r for r in report_files if r.get("is_detailed")]
 
@@ -411,10 +574,11 @@ def build_sidebar_html(report_files: list[dict], current_file: str = "") -> str:
     # Main reports
     lines.append('<div class="section-label">Main Reports</div>')
     lines.append("<ul>")
-    lines.append(f'<li><a href="index.html">Index</a></li>')
+    lines.append(f'<li><a href="{prefix}index.html">Index</a></li>')
     for r in main_reports:
         active = ' class="active"' if r["html_name"] == current_file else ""
-        lines.append(f'<li><a href="{html_mod.escape(r["html_name"], quote=True)}"{active}>{html_mod.escape(r["display_name"])}</a></li>')
+        href = f'{prefix}{r["html_name"]}' if _is_safe_uri(r["html_name"]) else "#"
+        lines.append(f'<li><a href="{html_mod.escape(href, quote=True)}"{active}>{html_mod.escape(r["display_name"])}</a></li>')
     lines.append("</ul>")
 
     # Detailed reports
@@ -423,7 +587,8 @@ def build_sidebar_html(report_files: list[dict], current_file: str = "") -> str:
         lines.append("<ul>")
         for r in detailed_reports:
             active = ' class="active"' if r["html_name"] == current_file else ""
-            lines.append(f'<li><a href="{html_mod.escape(r["html_name"], quote=True)}"{active}>{html_mod.escape(r["display_name"])}</a></li>')
+            href = f'{prefix}{r["html_name"]}' if _is_safe_uri(r["html_name"]) else "#"
+            lines.append(f'<li><a href="{html_mod.escape(href, quote=True)}"{active}>{html_mod.escape(r["display_name"])}</a></li>')
         lines.append("</ul>")
 
     lines.append("</nav>")
@@ -440,7 +605,9 @@ def convert_md_to_html(
 
     Returns dict with metadata about the conversion.
     """
-    md_text = md_path.read_text(encoding="utf-8")
+    _assert_no_symlink_components(md_path)
+    _assert_no_symlink_components(html_path)
+    md_text = _safe_read_text(md_path)
 
     md_processor = markdown.Markdown(
         extensions=["tables", "fenced_code", "toc", "nl2br", "sane_lists"],
@@ -448,7 +615,8 @@ def convert_md_to_html(
     )
     html_body = md_processor.convert(md_text)
 
-    # Post-processing
+    # Post-processing (sanitize raw HTML before anchor/badge/mermaid transforms)
+    html_body = sanitize_rendered_html(html_body)
     html_body = fix_toc_anchors(html_body)
     html_body = apply_severity_badges(html_body)
     html_body = convert_mermaid_blocks(html_body)
@@ -463,16 +631,19 @@ def convert_md_to_html(
     # Check if mermaid is used
     has_mermaid = 'class="mermaid"' in html_body
     mermaid_script = ""
+    csp_policy = REPORT_CSP
     if has_mermaid:
-        mermaid_script = f"""
-<script src="{MERMAID_CDN}"></script>
-<script>mermaid.initialize({{startOnLoad: true, theme: 'neutral'}});</script>
-"""
+        csp_policy = REPORT_CSP_MERMAID
+        mermaid_script = (
+            f'\n<script src="{MERMAID_CDN}" integrity="{MERMAID_SRI}" crossorigin="anonymous"></script>\n'
+            f'<script>{_MERMAID_INIT_JS}</script>\n'
+        )
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="{csp_policy}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{html_mod.escape(title)}</title>
 <style>
@@ -508,6 +679,7 @@ def generate_index_page(
     project_name: str = "Threat Assessment",
 ) -> Path:
     """Generate index.html with links to all reports."""
+    _assert_no_symlink_components(html_dir)
     main_reports = [r for r in report_files if not r.get("is_detailed")]
     detailed_reports = [r for r in report_files if r.get("is_detailed")]
 
@@ -519,7 +691,8 @@ def generate_index_page(
     lines.append("<h2>Main Reports</h2>")
     lines.append('<ul class="report-list">')
     for r in main_reports:
-        lines.append(f"""<li><a href="{html_mod.escape(r['html_name'], quote=True)}">
+        href = r["html_name"] if _is_safe_uri(r["html_name"]) else "#"
+        lines.append(f"""<li><a href="{html_mod.escape(href, quote=True)}">
 <div class="report-title">{html_mod.escape(r['display_name'])}</div>
 <div class="report-meta">{html_mod.escape(r['md_name'])}</div>
 </a></li>""")
@@ -530,7 +703,8 @@ def generate_index_page(
         lines.append("<h2>Detailed Risk Analysis Reports</h2>")
         lines.append('<ul class="report-list">')
         for r in detailed_reports:
-            lines.append(f"""<li><a href="{html_mod.escape(r['html_name'], quote=True)}">
+            href = r["html_name"] if _is_safe_uri(r["html_name"]) else "#"
+            lines.append(f"""<li><a href="{html_mod.escape(href, quote=True)}">
 <div class="report-title">{html_mod.escape(r['display_name'])}</div>
 <div class="report-meta">{html_mod.escape(r['md_name'])}</div>
 </a></li>""")
@@ -543,6 +717,7 @@ def generate_index_page(
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="{REPORT_CSP}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{html_mod.escape(project_name)} - Report Index</title>
 <style>
@@ -556,6 +731,7 @@ def generate_index_page(
 """
 
     index_path = html_dir / "index.html"
+    _assert_no_symlink_components(index_path, allowed_root=html_dir)
     index_path.write_text(html_doc, encoding="utf-8")
     return index_path
 
@@ -584,9 +760,11 @@ def discover_reports(input_dir: Path, include_detailed: bool = False) -> list[di
     """
     reports = []
 
-    # Main reports (*.md in root, excluding phase working files)
+    # Main reports (*.md in root, excluding phase working files and symlinks)
     md_files = sorted(input_dir.glob("*.md"))
     for md_path in md_files:
+        if md_path.is_symlink():
+            continue
         name = md_path.stem
         # Skip phase working reports (P1-*, P2-*, etc.) — they're intermediate
         if re.match(r"^P\d+-", name):
@@ -612,9 +790,11 @@ def discover_reports(input_dir: Path, include_detailed: bool = False) -> list[di
     # Detailed VR reports
     if include_detailed:
         detailed_dir = input_dir / "detailed"
-        if detailed_dir.is_dir():
+        if detailed_dir.is_dir() and not detailed_dir.is_symlink():
             vr_files = sorted(detailed_dir.glob("VR-*.md"))
             for vr_path in vr_files:
+                if vr_path.is_symlink():
+                    continue
                 name = vr_path.stem
                 reports.append({
                     "md_path": vr_path,

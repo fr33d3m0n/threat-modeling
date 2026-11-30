@@ -1,4 +1,4 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # Phase 3: Trust Boundary Evaluation
 
@@ -61,11 +61,11 @@ Identify all trust boundaries, evaluate security controls for cross-boundary flo
 **Step 1: Read Upstream Data** (BLOCKING - MUST execute)
 ```bash
 # Read P2 YAML data
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --summary --root .
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
 
 # Or read directly
-cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
 ```
 ⛔ If P2 YAML does not exist or is invalid → STOP and return to complete P2
 
@@ -89,15 +89,15 @@ cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
 
 ⛔ PLANNING CHECK
 - Sub-tasks decomposed? [YES/NO]
-- Ready to execute TaskCreate? [YES/NO]
+- Ready to enter S3-EXECUTING (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-03`)? [YES/NO]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-**Step 3**: ⚠️ `TaskCreate` ALL sub-tasks before implementation (MANDATORY).
+**Step 3**: Confirm the phase sub-tasks in the execution plan and transition TESM to `S3-EXECUTING` (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-03`); mirror on the host task list only per `SKILL.md` "Task Surface Sync".
 
 **Step 4: Multi-Perspective Parallel Analysis** (RECOMMENDED)
 
-Launch `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `model: "opus"`). Each receives P2 DFD data + its perspective prompt:
+Launch `‖` sub-agents via the host's parallel sub-agent tool (read-only workers return results to the Lead single writer). Each receives P2 DFD data + its perspective prompt:
 
 **‖ Architect**: "Evaluate trust boundaries as a software architect. Focus: boundary placement correctness, zone topology design, network segmentation layering, defense-in-depth structure. Verify all DFD components assigned to correct zones and all inter-zone connections identified."
 
@@ -106,12 +106,12 @@ Launch `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `mo
 **Merge**: Union of findings → deduplicate by boundary ID → keep highest severity on conflict.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-### ⚡ EXECUTION — TaskUpdate(in_progress) → Execute → Verify → TaskUpdate(completed) | Fail → Retry 3x → CHECKPOINT
+### ⚡ EXECUTION — S3-EXECUTING → Execute → Verify → S4-REFLECTING | Fail → Retry 3x → CHECKPOINT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 **Output Order** (CRITICAL):
-1. **Write YAML first**: `.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml`
-2. **Write MD second**: `.phase_working/{SESSION_ID}/reports/P3-TRUST-BOUNDARY.md`
+1. **Write YAML first**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml`
+2. **Write MD second**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P3-TRUST-BOUNDARY.md`
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ### 🔍 REFLECTION - Completion Verification
@@ -146,8 +146,8 @@ Launch `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `mo
 
 ### ⚠️ Dual Output (YAML first → MD second)
 
-1. **YAML** (PRIMARY): `.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml`
-2. **MD** (SECONDARY): `.phase_working/{SESSION_ID}/reports/P3-TRUST-BOUNDARY.md`
+1. **YAML** (PRIMARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml`
+2. **MD** (SECONDARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P3-TRUST-BOUNDARY.md`
 - **Input**: Read `P2_dfd_elements.yaml` (❌ NOT .md reports)
 - ❌ Writing only .md without .yaml | ✅ .yaml is the authoritative data source
 
@@ -164,16 +164,16 @@ Launch `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `mo
 ### Validation Gate
 
 Phase 3 CANNOT complete until:
-1. `.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml` exists and is valid YAML
+1. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml` exists and is valid YAML
 2. Every DFD element mapped to a trust boundary zone
 3. All cross-boundary flows have security controls documented
-4. `.phase_working/{SESSION_ID}/reports/P3-TRUST-BOUNDARY.md` exists
+4. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P3-TRUST-BOUNDARY.md` exists
 
 ---
 
 ## Input Context
 
-← P2: `dfd_elements` from `.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml`
+← P2: `dfd_elements` from `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml`
 
 ### ⚠️ MANDATORY: Query P2 Data Before Analysis
 
@@ -181,19 +181,19 @@ Phase 3 CANNOT complete until:
 
 ```bash
 # Step 1: Get P2 summary for DFD overview
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --summary --root .
 
 # Step 2: Get detailed DFD elements (REQUIRED for boundary mapping)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type dfd --root .
 
 # Step 3: Get data flows (REQUIRED for cross-boundary analysis)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type flows --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 2 --type flows --root .
 ```
 
 **Or read YAML directly**:
 ```bash
 # PRIMARY source - REQUIRED
-cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
 ```
 
 **CRITICAL**: Do NOT generate P3 trust boundaries from memory. MUST read P2 DFD data first!

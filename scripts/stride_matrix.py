@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
+# Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
 
 """
 STRIDE per Interaction Matrix Calculator.
@@ -27,33 +27,67 @@ import argparse
 import json
 import re
 import sys
-from typing import Dict, Optional
+from typing import Dict, Optional, Union
 
 
 # Element ID validation pattern
-# Standard formats: P001, DS001, DF001, EI001, TB001 (prefix + 3-digit number)
-# Flexible formats: P1, DS2, GW, API (alphanumeric identifiers)
-# Forbidden: special characters, whitespace, empty
-ELEMENT_ID_PATTERN = re.compile(r'^[A-Za-z][A-Za-z0-9]*$')
+# Canonical hyphenated formats: P-001, DS-001, DF-001, EI-001, EP-API-001, TB-001
+# Legacy/flexible formats: P001, P1, DS2, GW, API
+# Forbidden: special characters (other than single interior hyphens), whitespace, empty
+ELEMENT_ID_PATTERN = re.compile(r'^[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*$')
+THREAT_ELEMENT_ID_PATTERN = re.compile(
+    r'^(?:(?:P|DS|DF|EI|TB)-\d{3}|EP-[A-Z0-9]+-\d{3}|[A-Za-z]+\d{1,4})$'
+)
+
+ELEMENT_TYPE_ALIASES = {
+    "process": "process",
+    "proc": "process",
+    "datastore": "data_store",
+    "data_store": "data_store",
+    "store": "data_store",
+    "dataflow": "data_flow",
+    "data_flow": "data_flow",
+    "flow": "data_flow",
+    "externalinteractor": "external_interactor",
+    "external_interactor": "external_interactor",
+    "externalentity": "external_interactor",
+    "external_entity": "external_interactor",
+    "interactor": "external_interactor",
+    "actor": "external_interactor",
+    "user": "external_interactor",
+}
+
+
+def normalize_element_type(element_type: str) -> str:
+    """Normalize CamelCase, compact, or hyphenated DFD element type names to canonical snake_case."""
+    if not isinstance(element_type, str):
+        return ""
+    # Split CamelCase boundaries before lowercasing (e.g., DataStore -> data_store)
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", element_type.strip())
+    normalized = spaced.lower().replace("-", "_").replace(" ", "_")
+    normalized = re.sub(r"_+", "_", normalized).strip("_")
+    compact = normalized.replace("_", "")
+    return ELEMENT_TYPE_ALIASES.get(normalized) or ELEMENT_TYPE_ALIASES.get(compact) or normalized
 
 
 def validate_element_id(element_id: str) -> Optional[str]:
     """
     Validate element ID format.
 
-    Standard formats (per SKILL.md):
-        - P001, P002 (Process)
-        - DS001, DS002 (Data Store)
-        - DF001, DF002 (Data Flow)
-        - EI001, EI002 (External Interactor)
-        - TB001, TB002 (Trust Boundary)
+    Canonical formats (per SKILL.md / data-model.yaml):
+        - P-001, P-002 (Process)
+        - DS-001, DS-002 (Data Store)
+        - DF-001, DF-002 (Data Flow)
+        - EI-001, EI-002 (External Interactor)
+        - EP-API-001 (Entry Point)
+        - TB-001, TB-002 (Trust Boundary)
 
-    Flexible formats (backward compatible):
-        - P1, DS2, GW, API (alphanumeric identifiers)
+    Legacy/flexible formats (backward compatible):
+        - P001, P1, DS2, GW, API (alphanumeric identifiers)
 
     Forbidden:
         - Empty strings
-        - Special characters (@, #, $, -, etc.)
+        - Special characters (@, #, $, trailing/double hyphens, etc.)
         - Whitespace
         - Strings starting with numbers
 
@@ -75,11 +109,11 @@ def validate_element_id(element_id: str) -> Optional[str]:
     if not element_id:
         return "Element ID cannot be empty or whitespace"
 
-    # Check pattern: alphanumeric starting with letter
+    # Check pattern: alphanumeric starting with letter, optional single interior hyphens
     if not ELEMENT_ID_PATTERN.match(element_id):
         return (
             f"Invalid element ID format: '{element_id}'. "
-            f"Expected: alphanumeric starting with letter (e.g., P1, DS001, GW, API)"
+            f"Expected: e.g., P-001, DS-001, EP-API-001, or alphanumeric starting with letter (P1, DS001)"
         )
 
     return None  # Valid
@@ -143,7 +177,7 @@ STRIDE_CATEGORIES = {
 
 def get_applicable_stride(element_type: str) -> Dict:
     """Get applicable STRIDE categories for an element type."""
-    element = element_type.lower().replace("-", "_").replace(" ", "_")
+    element = normalize_element_type(element_type)
 
     if element not in STRIDE_MATRIX:
         return {"error": f"Invalid element type: {element_type}"}
@@ -168,8 +202,8 @@ def get_applicable_stride(element_type: str) -> Dict:
 
 def analyze_interaction(source: str, target: str) -> Dict:
     """Analyze STRIDE threats for a source-target interaction."""
-    source = source.lower().replace("-", "_").replace(" ", "_")
-    target = target.lower().replace("-", "_").replace(" ", "_")
+    source = normalize_element_type(source)
+    target = normalize_element_type(target)
 
     if source not in STRIDE_MATRIX:
         return {"error": f"Invalid source type: {source}"}
@@ -201,46 +235,58 @@ def analyze_interaction(source: str, target: str) -> Dict:
     }
 
 
-def generate_threat_id(stride_code: str, element_id: str, sequence: str) -> Dict:
+def generate_threat_id(stride_code: str, element_id: str, sequence: Union[str, int]) -> Dict:
     """
     Generate a threat ID in TMT format.
 
     Args:
         stride_code: STRIDE category code (S, T, R, I, D, E)
-        element_id: DFD element ID (e.g., P1, DS2, DF001)
-        sequence: Threat sequence number (will be zero-padded to 3 digits)
+        element_id: DFD element ID (e.g., P-001, EP-API-001, P001, P1, DS2)
+        sequence: Threat sequence number in 1..999 (will be zero-padded to 3 digits)
 
     Returns:
         Dict with threat_id and metadata, or error dict if invalid input
     """
-    stride_code = stride_code.upper()
+    if not isinstance(stride_code, str) or not stride_code.strip():
+        return {"error": f"Invalid STRIDE code: {stride_code!r}"}
+    stride_code = stride_code.strip().upper()
 
     # Validate STRIDE code
     if stride_code not in STRIDE_CATEGORIES:
         return {"error": f"Invalid STRIDE code: {stride_code}"}
 
-    # Validate element ID format (ARCH-001 fix)
+    # Validate element ID format and strict threat-generation grammar (F-07)
     element_id_error = validate_element_id(element_id)
     if element_id_error:
         return {"error": element_id_error}
+    element_id = element_id.strip().upper()
+    if not THREAT_ELEMENT_ID_PATTERN.match(element_id):
+        return {
+            "error": (
+                f"Element ID '{element_id}' lacks a valid component index for threat generation "
+                "(expected e.g. P-001, EP-API-001, or P001)"
+            )
+        }
 
-    # SM-S4 fix: Validate sequence is numeric
-    sequence = sequence.strip()
-    if not sequence.isdigit():
-        return {"error": f"Sequence must be numeric, got: {sequence}"}
+    # F-07: Validate strict integer sequence bounds 1..999 (reject 0 and >=1000)
+    if isinstance(sequence, bool):
+        return {"error": f"Sequence must be numeric, got: {sequence!r}"}
+    seq_str = str(sequence).strip()
+    if not seq_str.isascii() or not seq_str.isdigit():
+        return {"error": f"Sequence must be ASCII digits in 1..999, got: {sequence!r}"}
+    seq_num = int(seq_str)
+    if seq_num < 1 or seq_num > 999:
+        return {"error": f"Sequence out of range (must be 1..999), got: {seq_num}"}
 
-    # Normalize element_id (strip whitespace)
-    element_id = element_id.strip()
-
-    # Generate threat ID
-    threat_id = f"T-{stride_code}-{element_id}-{sequence.zfill(3)}"
+    seq_padded = f"{seq_num:03d}"
+    threat_id = f"T-{stride_code}-{element_id}-{seq_padded}"
 
     return {
         "threat_id": threat_id,
         "stride_code": stride_code,
         "stride_name": STRIDE_CATEGORIES[stride_code]["name"],
         "element_id": element_id,
-        "sequence": sequence,
+        "sequence": seq_padded,
     }
 
 
@@ -284,6 +330,7 @@ Examples:
 
     parser.add_argument(
         "--element", "-e",
+        type=normalize_element_type,
         choices=["process", "data_store", "data_flow", "external_interactor"],
         help="Get applicable STRIDE for element type"
     )

@@ -1,4 +1,4 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # Phase 2: Call Flow & DFD Analysis
 
@@ -62,11 +62,11 @@ Build complete Data Flow Diagram (DFD) and Call Flow Diagram (CFD) to establish 
 **Step 1: Read Upstream Data** (BLOCKING - MUST execute)
 ```bash
 # Read P1 YAML data
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --summary --root .
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --type entry_points --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --type entry_points --root .
 
 # Or read directly
-cat .phase_working/{SESSION_ID}/data/P1_project_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml
 ```
 ⛔ If P1 YAML does not exist or is invalid → STOP and return to complete P1
 
@@ -90,15 +90,15 @@ cat .phase_working/{SESSION_ID}/data/P1_project_context.yaml
 
 ⛔ PLANNING CHECK
 - Sub-tasks decomposed? [YES/NO]
-- Ready to execute TaskCreate? [YES/NO]
+- Ready to enter S3-EXECUTING (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-02`)? [YES/NO]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-**Step 3**: ⚠️ `TaskCreate` ALL sub-tasks before implementation (MANDATORY).
+**Step 3**: Confirm the phase sub-tasks in the execution plan and transition TESM to `S3-EXECUTING` (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-02`); mirror on the host task list only per `SKILL.md` "Task Surface Sync".
 
 **Step 4: Multi-Perspective Parallel Analysis** (RECOMMENDED)
 
-Launch `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `model: "opus"`). Each receives P1 data + its perspective prompt:
+Launch `‖` sub-agents via the host's parallel sub-agent tool (read-only workers return results to the Lead single writer). Each receives P1 data + its perspective prompt:
 
 **‖ Architect**: "Analyze DFD as a software architect. Focus: module interaction completeness, layer boundary crossings, data flow path coverage, component coupling patterns. Flag missing inter-module connections and incomplete call chains."
 
@@ -107,20 +107,20 @@ Launch `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `mo
 **Merge**: Union of findings → deduplicate by element ID → keep highest severity on conflict.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-### ⚡ EXECUTION — TaskUpdate(in_progress) → Execute → Verify → TaskUpdate(completed) | Fail → Retry 3x → CHECKPOINT
+### ⚡ EXECUTION — S3-EXECUTING → Execute → Verify → S4-REFLECTING | Fail → Retry 3x → CHECKPOINT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 **Output Order** (CRITICAL):
-1. **Write YAML first**: `.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml`
-2. **Write MD second**: `.phase_working/{SESSION_ID}/reports/P2-DFD-ANALYSIS.md`
+1. **Write YAML first**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml`
+2. **Write MD second**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P2-DFD-ANALYSIS.md`
 
 **Key Commands**:
 ```bash
 # P2.0 Task extraction
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-extract-tasks --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-extract-tasks --root .
 
 # P2.T.3 Coverage validation
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-validate-coverage --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-validate-coverage --root .
 ```
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -157,8 +157,8 @@ python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-validate-cove
 
 ### ⚠️ Dual Output (YAML first → MD second)
 
-1. **YAML** (PRIMARY): `.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml`
-2. **MD** (SECONDARY): `.phase_working/{SESSION_ID}/reports/P2-DFD-ANALYSIS.md`
+1. **YAML** (PRIMARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml`
+2. **MD** (SECONDARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P2-DFD-ANALYSIS.md`
 - **Input**: Read `P1_project_context.yaml` (❌ NOT .md reports)
 - ❌ Writing only .md without .yaml | ✅ .yaml is the authoritative data source
 
@@ -177,7 +177,7 @@ python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-validate-cove
 ### Validation Gate
 
 Phase 2 CANNOT complete until:
-1. `.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml` exists and is valid YAML
+1. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml` exists and is valid YAML
 2. **Multi-Dimensional Coverage Verification (GAP-2 FIX)**:
    - `l1_coverage.interfaces.coverage_percentage == 100` (BLOCKING)
    - `l1_coverage.data_flows.coverage_percentage == 100` (BLOCKING)
@@ -186,7 +186,7 @@ Phase 2 CANNOT complete until:
 3. Every interface has corresponding data_flow with source/destination
 4. Every data_store has access_patterns[] and sensitivity_level
 5. Dynamic call indicators documented with impact assessment
-6. `.phase_working/{SESSION_ID}/reports/P2-DFD-ANALYSIS.md` exists
+6. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P2-DFD-ANALYSIS.md` exists
 
 ---
 
@@ -200,19 +200,19 @@ Phase 2 CANNOT complete until:
 
 ```bash
 # Step 1: Get P1 summary for context
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --summary --root .
 
 # Step 2: Get detailed entry points (REQUIRED for DFD)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --type entry_points --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --type entry_points --root .
 
 # Step 3: Get module inventory (REQUIRED for mapping)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --type modules --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 1 --type modules --root .
 ```
 
 **Or read YAML directly**:
 ```bash
 # PRIMARY source - REQUIRED
-cat .phase_working/{SESSION_ID}/data/P1_project_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml
 ```
 
 **CRITICAL**: Do NOT generate P2 DFD from memory or context alone. MUST read P1 data first!
@@ -237,7 +237,7 @@ P2 uses a two-track analysis approach:
 ├────────────────────────────────────────────────────────────────────────────────┤
 │                                                                                 │
 │  P2.0 Init (Script)                                                            │
-│    │ ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-extract-tasks                                          │
+│    │ ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-extract-tasks                                          │
 │    │ Input: P1_project_context.yaml                                            │
 │    │ Output: P2_traversal_tasks.yaml                                           │
 │    ▼                                                                            │
@@ -258,13 +258,13 @@ P2 uses a two-track analysis approach:
 │    │      Output: P2_traverse_{NNN}.yaml per sub-agent                         │
 │    │                                                                            │
 │    ├── P2.T.2: Merge results (Script)                                          │
-│    │      ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-merge-traversal                                   │
+│    │      ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-merge-traversal                                   │
 │    │      Output: P2_full_traversal.yaml                                       │
 │    │                                                                            │
 │    └── P2.T.3: Validate coverage (Script)                                      │
-│           ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-validate-coverage                                 │
+│           ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-validate-coverage                                 │
 │           If coverage < 100%:                                                  │
-│             ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-gap-analysis                                    │
+│             ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-gap-analysis                                    │
 │             → Create supplemental tasks                                        │
 │             → LOOP (MAX_ITERATIONS=3)                                          │
 │           If coverage == 100%: PROCEED                                         │
@@ -306,20 +306,20 @@ P2 uses a two-track analysis approach:
 | Coverage < 100% after 3 iterations | Complex/legacy code | User decision: accept_partial / manual_analysis / abort |
 | Merge conflict | Duplicate IDs | Script auto-deduplicates, logs conflicts |
 
-**Fallback Strategy**: If script fails after 2 retries, log error to `P2_error_log.yaml` and continue with partial data. Set `coverage_confidence: 0.50` with `"script_fallback": true` note.
+**Halt Strategy**: Silent partial-confidence continuation is prohibited. If script execution fails repeatedly or `current_iteration >= max_iterations` with unresolved gaps, HALT cleanly and require explicit user decision (`accept_partial` with documented gaps, `manual_analysis`, or `abort`).
 
 ---
 
 ### P2.0 Init: Task Extraction
 
-**Executor**: Script (`${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-extract-tasks`)
+**Executor**: Script (`${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-extract-tasks`)
 
 **Input**: `P1_project_context.yaml`
 
 **Output**: `P2_traversal_tasks.yaml`
 
 ```yaml:P2_traversal_tasks
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0 (20261130b)"
 session_id: "OPEN-WEBUI-20260130_143022"
 generated_at: "2026-01-30T14:30:22Z"
 
@@ -362,10 +362,10 @@ task_summary:
 
 #### Sub-Agent Execution Specification
 
-**Spawning Mechanism**: Use Claude Code's `Task` tool to spawn parallel sub-agents:
+**Spawning Mechanism**: Use the host's parallel sub-agent tool (Lead remains single writer for state/YAML):
 ```
-Task tool invocation:
-- subagent_type: "Explore" (for code analysis)
+Sub-agent invocation (host-neutral):
+- role: read-only code analysis worker
 - prompt: "Analyze module M-xxx for DFD elements..."
 - run_in_background: true (for parallel execution)
 ```
@@ -411,7 +411,7 @@ Output required:
 > **ID Numbering Convention**: Sub-agents use offset sequences (100+, 200+, etc.) to avoid ID conflicts during parallel analysis. The merge step (P2.T.2) normalizes all IDs to standard `{Entity}-{Seq:03d}` format.
 
 ```yaml:P2_traverse_001
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0 (20261130b)"
 task_id: TT-001
 target_id: M-001
 analyzed_at: "2026-01-30T14:35:00Z"
@@ -448,14 +448,14 @@ coverage_metrics:
 
 #### P2.T.2 Merge Traversal Results
 
-**Executor**: Script (`${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-merge-traversal`)
+**Executor**: Script (`${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-merge-traversal`)
 
 **Input**: All `P2_traverse_{NNN}.yaml` files
 
 **Output**: `P2_full_traversal.yaml`
 
 ```yaml:P2_full_traversal
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0 (20261130b)"
 session_id: "OPEN-WEBUI-20260130_143022"
 merged_at: "2026-01-30T15:00:00Z"
 
@@ -484,7 +484,7 @@ aggregate_metrics:
 
 #### P2.T.3 Coverage Validation
 
-**Executor**: Script (`${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-validate-coverage`)
+**Executor**: Script (`${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-validate-coverage`)
 
 **Validation Logic**:
 ```python
@@ -505,7 +505,7 @@ else:
 **Output**: `P2_coverage_report.yaml`
 
 ```yaml:P2_coverage_report
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0 (20261130b)"
 session_id: "OPEN-WEBUI-20260130_143022"
 validated_at: "2026-01-30T15:10:00Z"
 
@@ -548,7 +548,7 @@ validation_result:
 
 #### Gap Analysis (if coverage < 100%)
 
-**Executor**: Script (`${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-gap-analysis`)
+**Executor**: Script (`${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-gap-analysis`)
 
 **Output**: Supplemental tasks for missing elements with root cause analysis
 
@@ -565,7 +565,7 @@ validation_result:
 | `unknown` | Unknown root cause | High | Manual investigation required |
 
 ```yaml:P2_gap_tasks
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0 (20261130b)"
 analyzed_at: "2026-01-30T15:15:00Z"
 
 gaps_identified:
@@ -622,7 +622,7 @@ iteration_status:
 
 #### Gap Task Dispatch
 
-**Executor**: Script (`${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-dispatch-gap-tasks`)
+**Executor**: Script (`${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p2-dispatch-gap-tasks`)
 
 Dispatches gap remediation tasks to sub-agents with appropriate instructions based on root cause.
 

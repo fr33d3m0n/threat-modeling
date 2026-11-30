@@ -1,4 +1,4 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # Phase 8R: Detailed Risk Analysis Reports (Optional)
 
@@ -112,13 +112,13 @@ VR-xxx → F-xxx (from P1-P3)
 
 ```bash
 # Load all VR data with cross-references
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --session-id {SESSION_ID}
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --session-id {SESSION_ID}
 
 # Load mitigation mappings
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 7 --session-id {SESSION_ID}
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 7 --session-id {SESSION_ID}
 
 # Load P8 manifest for report structure
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 8 --session-id {SESSION_ID}
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 8 --session-id {SESSION_ID}
 ```
 
 ### 1.2 Build VR Index
@@ -397,10 +397,10 @@ Risk_Assessment_Report/
 
 ### 4.2 P8R Manifest (YAML Output)
 
-Write to `.phase_working/{SESSION_ID}/data/P8R_manifest.yaml`:
+Write to `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P8R_manifest.yaml`:
 
 ```yaml
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0 (20261130b)"
 phase: "P8R"
 session_id: "{SESSION_ID}"
 generated_at: "{ISO_8601_TIMESTAMP}"

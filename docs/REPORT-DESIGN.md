@@ -1,9 +1,9 @@
-<!-- Threat Modeling Skill | Version 3.1.0 (20260313a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # v3.0.3 Report Enhancement Design Document
 
-**Version**: 3.1.0
-**Date**: 2026-02-09 (updated 2026-03-12)
+**Version**: 3.3.0
+**Date**: 2026-02-09 (updated 2026-11-30)
 **Status**: Approved
 
 ---

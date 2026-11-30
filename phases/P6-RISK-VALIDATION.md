@@ -1,4 +1,4 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # Phase 6: Risk Validation
 
@@ -66,17 +66,17 @@ Validate threat exploitability, design attack paths and POC, NOT mitigations
 **Step 1: Read ALL Upstream Data** (BLOCKING - MUST execute)
 ```bash
 # Aggregate all P1-P5 data
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --aggregate --phases 1,2,3,4,5 --format summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --aggregate --phases 1,2,3,4,5 --format summary --root .
 
 # Verify P5 threat count (Count Conservation baseline)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --verify-p5-coverage --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --verify-p5-coverage --root .
 
 # Or read all directly
-cat .phase_working/{SESSION_ID}/data/P1_project_context.yaml
-cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
-cat .phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
-cat .phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
-cat .phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
 ```
 ⛔ If any upstream YAML does not exist or is invalid → STOP and return to complete upstream Phase
 
@@ -100,15 +100,15 @@ cat .phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
 
 ⛔ PLANNING CHECK
 - Sub-tasks decomposed? [YES/NO]
-- Ready to TaskCreate? [YES/NO]
+- Ready to enter S3-EXECUTING (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-06`)? [YES/NO]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-**Step 3**: ⚠️ `TaskCreate` ALL sub-tasks before implementation (MANDATORY).
+**Step 3**: Confirm the phase sub-tasks in the execution plan and transition TESM to `S3-EXECUTING` (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-06`); mirror on the host task list only per `SKILL.md` "Task Surface Sync".
 
 **Step 4: Multi-Perspective Parallel Analysis** (RECOMMENDED)
 
-Launch 4 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `model: "opus"`). Each receives P1-P5 data + its perspective prompt:
+Launch 4 `‖` sub-agents via the host's parallel sub-agent tool (read-only workers return results to the Lead single writer). Each receives P1-P5 data + its perspective prompt:
 
 **‖ Architect**: "Validate risks from an architecture perspective. Focus: systemic risk patterns across component boundaries, cascading failure scenarios, architectural single-points-of-failure, risk amplification through component coupling, defense-in-depth gap analysis for validated threats."
 
@@ -121,12 +121,12 @@ Launch 4 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `
 **Merge**: Union of all VR-xxx → cross-reference: architectural risk patterns from Architect + AP/AC from Analyst + CVE/CVSS from Researcher + POC from Planner into each validated risk.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-### ⚡ EXECUTION — TaskUpdate(in_progress) → Execute → Verify → TaskUpdate(completed) | Fail → Retry 3x → CHECKPOINT
+### ⚡ EXECUTION — S3-EXECUTING → Execute → Verify → S4-REFLECTING | Fail → Retry 3x → CHECKPOINT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 **Output Sequence** (CRITICAL):
-1. **Write YAML first**: `.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml`
-2. **Write MD after**: `.phase_working/{SESSION_ID}/reports/P6-RISK-VALIDATION.md`
+1. **Write YAML first**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml`
+2. **Write MD after**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P6-RISK-VALIDATION.md`
 
 **Count Conservation Verification** (MANDATORY):
 ```
@@ -168,8 +168,8 @@ P5.threat_inventory.total = verified + theoretical + pending + excluded
 
 ### ⚠️ Dual Output (YAML first → MD second)
 
-1. **YAML** (PRIMARY): `.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml`
-2. **MD** (SECONDARY): `.phase_working/{SESSION_ID}/reports/P6-RISK-VALIDATION.md`
+1. **YAML** (PRIMARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml`
+2. **MD** (SECONDARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P6-RISK-VALIDATION.md`
 - **Input**: Read `P5_threat_inventory.yaml` + `P4_security_gaps.yaml` (❌ NOT .md reports)
 - ❌ Writing only .md without .yaml | ✅ .yaml is the authoritative data source
 
@@ -185,10 +185,10 @@ P5.threat_inventory.total = verified + theoretical + pending + excluded
 ### Validation Gate
 
 Phase 6 CANNOT complete until:
-1. `.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml` exists and is valid YAML
+1. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml` exists and is valid YAML
 2. Count conservation: P5.total == verified + theoretical + pending + excluded
 3. Critical/High risks have POC details
-4. `.phase_working/{SESSION_ID}/reports/P6-RISK-VALIDATION.md` exists
+4. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P6-RISK-VALIDATION.md` exists
 
 ---
 
@@ -208,7 +208,7 @@ Phase 6 CANNOT complete until:
 
 ## Input Context
 
-← ALL P1-P5: Read from `.phase_working/{SESSION_ID}/data/P{1-5}_*.yaml`
+← ALL P1-P5: Read from `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P{1-5}_*.yaml`
 
 **CRITICAL**: Phase 6 consolidates ALL previous findings, not just Phase 5 threats.
 
@@ -218,26 +218,26 @@ Phase 6 CANNOT complete until:
 
 ```bash
 # Step 1: Get aggregate summary from all phases
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --aggregate --phases 1,2,3,4,5 --format summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --aggregate --phases 1,2,3,4,5 --format summary --root .
 
 # Step 2: Get P5 threat inventory (PRIMARY input)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 5 --type threats --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 5 --type threats --root .
 
 # Step 3: Get P4 security gaps for consolidated view
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 4 --type gaps --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 4 --type gaps --root .
 
 # Step 4: Verify P5 count for conservation formula
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --verify-p5-coverage --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --verify-p5-coverage --root .
 ```
 
 **Or read YAML directly**:
 ```bash
 # PRIMARY sources - ALL REQUIRED for Count Conservation
-cat .phase_working/{SESSION_ID}/data/P1_project_context.yaml
-cat .phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
-cat .phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
-cat .phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
-cat .phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml
 ```
 
 **CRITICAL**: Count Conservation Formula MUST hold:
@@ -254,26 +254,26 @@ Do NOT validate risks from memory. MUST read P5 threat data to verify counts!
 ```yaml
 # Required section in P6_validated_risks.yaml
 input_aggregation:
-  schema_version: "3.2.0 (20260512a)"
+  schema_version: "3.3.0 (20261130b)"
   aggregated_at: "2026-01-31T12:00:00Z"
 
   # Source file checksums for integrity verification
   source_files:
     P1_project_context:
-      path: ".phase_working/{SESSION_ID}/data/P1_project_context.yaml"
+      path: "Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml"
       exists: true
       checksum_sha256: "abc123..."  # Optional but recommended
     P2_dfd_elements:
-      path: ".phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml"
+      path: "Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml"
       exists: true
     P3_boundary_context:
-      path: ".phase_working/{SESSION_ID}/data/P3_boundary_context.yaml"
+      path: "Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml"
       exists: true
     P4_security_gaps:
-      path: ".phase_working/{SESSION_ID}/data/P4_security_gaps.yaml"
+      path: "Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml"
       exists: true
     P5_threat_inventory:
-      path: ".phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml"
+      path: "Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml"
       exists: true
       mandatory: true  # P6 cannot proceed without P5
 
@@ -350,14 +350,14 @@ Consolidate ALL findings from P1-P5, perform deep validation from attacker's per
 **Query Commands**:
 ```bash
 # Attack path analysis
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --capec CAPEC-89 --attack-chain
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --attack-technique T1078
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --check-kev CVE-2024-XXXX
+${CLAUDE_SKILL_DIR}/kb --capec CAPEC-89 --attack-chain
+${CLAUDE_SKILL_DIR}/kb --attack-technique T1078
+${CLAUDE_SKILL_DIR}/kb --check-kev CVE-2024-XXXX
 
 # Verification tests
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --stride-tests S
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --cwe-tests CWE-89
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --wstg-category ATHN
+${CLAUDE_SKILL_DIR}/kb --stride-tests S
+${CLAUDE_SKILL_DIR}/kb --cwe-tests CWE-89
+${CLAUDE_SKILL_DIR}/kb --wstg-category ATHN
 ```
 
 ### KB Usage Logging (Recommended)
@@ -406,11 +406,11 @@ Read ALL phase data files and extract findings:
 
 ```bash
 # Required reads from phase data files
-.phase_working/{SESSION_ID}/data/P1_project_context.yaml    → architecture_findings
-.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml       → dataflow_findings
-.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml   → boundary_findings
-.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml      → security_gaps
-.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml   → threat_inventory
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml    → architecture_findings
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P2_dfd_elements.yaml       → dataflow_findings
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P3_boundary_context.yaml   → boundary_findings
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P4_security_gaps.yaml      → security_gaps
+Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P5_threat_inventory.yaml   → threat_inventory
 ```
 
 | Source | Finding Types | ID Format | Data Block |

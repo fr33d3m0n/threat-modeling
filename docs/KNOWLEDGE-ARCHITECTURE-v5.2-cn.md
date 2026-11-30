@@ -1,10 +1,10 @@
-<!-- Threat Modeling Skill | Version 3.1.0 (20260313a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # STRIDE Skill Set - 知识架构 v5.2.2
 
 **版本**: 5.2.2
-**日期**: 2026-01-27 (updated 2026-03-13)
-**状态**: Production - v3.1.0
+**日期**: 2026-01-27 (updated 2026-11-30)
+**状态**: Production - v3.3.0
 
 ---
 

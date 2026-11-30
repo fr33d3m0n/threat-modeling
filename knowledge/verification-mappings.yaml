@@ -1,4 +1,4 @@
-# Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
+# Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
 
 # Security Verification Knowledge Layer (Layer 3)
 # Maps CWE, STRIDE, and CAPEC to verification test procedures
@@ -36,7 +36,7 @@ wstg_categories:
     test_count: 11
     stride_relevance: [S, E]  # Spoofing, Elevation
 
-  AUTHZ:
+  ATHZ:
     name: "Authorization Testing"
     description: "Testing authorization and access control"
     test_count: 8
@@ -206,14 +206,14 @@ stride_verification_mappings:
           objective: "Verify biometric auth implementation"
 
     asvs_requirements:
-      - chapter: V2
+      - chapter: V6
         name: "Authentication"
         requirements:
-          - V2.1.1: "Verify strong password hashing"
-          - V2.1.2: "Verify password length requirements"
-          - V2.2.1: "Verify anti-automation controls"
-          - V2.5.1: "Verify recovery credential reset"
-          - V2.8.1: "Verify time-based OTP"
+          - V11.4.4: "Verify approved key derivation functions with key stretching for passwords"
+          - V6.2.1: "Verify password length requirements (>=8 characters, >=15 recommended)"
+          - V6.3.1: "Verify anti-automation / brute-force / credential-stuffing controls"
+          - V6.4.3: "Verify secure forgotten password reset without bypassing MFA"
+          - V6.5.1: "Verify OTP/TOTP/lookup secrets single-use"
 
     test_procedures:
       manual:
@@ -296,26 +296,26 @@ stride_verification_mappings:
 
     mastg_tests:
       primary:
-        - id: MASTG-TEST-0050
-          name: "Testing Input Validation"
+        - id: MASTG-TEST-0002
+          name: "Testing Local Storage for Input Validation"
           platform: android
           objective: "Verify mobile input validation"
 
-        - id: MASTG-TEST-0051
+        - id: MASTG-TEST-0025
           name: "Testing for Injection Flaws"
           platform: android
           objective: "Verify mobile injection prevention"
 
     asvs_requirements:
-      - chapter: V5
-        name: "Validation, Sanitization and Encoding"
+      - chapter: V1
+        name: "Encoding and Sanitization"
         requirements:
-          - V5.1.1: "Verify input validation architecture"
-          - V5.1.2: "Verify structured data is strongly typed"
-          - V5.2.1: "Verify HTML sanitization"
-          - V5.3.1: "Verify output encoding"
-          - V5.3.4: "Verify parameterized queries"
-          - V5.5.1: "Verify deserialization security"
+          - V1.1.1: "Verify single canonical input decoding before processing"
+          - V1.2.1: "Verify context-specific output encoding"
+          - V1.2.4: "Verify parameterized database queries (anti-SQLi)"
+          - V1.3.1: "Verify untrusted HTML sanitization"
+          - V1.5.1: "Verify restrictive XML parser config (anti-XXE)"
+          - V1.5.2: "Verify safe deserialization allowlisting"
 
     test_procedures:
       manual:
@@ -360,14 +360,14 @@ stride_verification_mappings:
           objective: "Verify log file permissions"
 
     asvs_requirements:
-      - chapter: V7
-        name: "Error Handling and Logging"
+      - chapter: V16
+        name: "Security Logging and Error Handling"
         requirements:
-          - V7.1.1: "Verify log content"
-          - V7.1.2: "Verify sensitive data not logged"
-          - V7.2.1: "Verify log format"
-          - V7.3.1: "Verify log protection"
-          - V7.4.1: "Verify time synchronization"
+          - V16.3.1: "Verify authentication operations logged"
+          - V16.2.5: "Verify sensitive data (credentials/tokens) masked or omitted in logs"
+          - V16.4.1: "Verify log encoding to prevent log injection"
+          - V16.3.2: "Verify failed authorization attempts logged"
+          - V16.2.2: "Verify synchronized time sources and UTC/offset timestamps in logs"
 
     test_procedures:
       manual:
@@ -429,7 +429,7 @@ stride_verification_mappings:
           name: "Testing for Weak Encryption"
           objective: "Verify strong encryption algorithms"
 
-        - id: WSTG-AUTHZ-04
+        - id: WSTG-ATHZ-04
           name: "Testing for Insecure Direct Object References"
           objective: "Verify IDOR protection"
 
@@ -449,30 +449,31 @@ stride_verification_mappings:
           platform: android
           objective: "Verify secure local storage"
 
-        - id: MASTG-TEST-0002
+        - id: MASTG-TEST-0003
           name: "Testing Logs for Sensitive Data"
           platform: android
           objective: "Verify no sensitive data in logs"
 
-        - id: MASTG-TEST-0008
-          name: "Testing for Sensitive Data in Backups"
+        - id: MASTG-TEST-0009
+          name: "Testing Backups for Sensitive Data"
           platform: android
           objective: "Verify backup security"
 
     asvs_requirements:
-      - chapter: V6
-        name: "Stored Cryptography"
+      - chapter: V11
+        name: "Cryptography"
         requirements:
-          - V6.1.1: "Verify regulated data encryption"
-          - V6.2.1: "Verify approved cryptographic algorithms"
-          - V6.2.5: "Verify proper key management"
+          - V11.1.1: "Verify key management policy and lifecycle"
+          - V11.3.1: "Verify insecure block modes and weak padding disallowed"
+          - V11.3.2: "Verify approved AEAD ciphers (e.g. AES-GCM)"
 
-      - chapter: V8
+      - chapter: V14
         name: "Data Protection"
         requirements:
-          - V8.1.1: "Verify sensitive data identification"
-          - V8.2.1: "Verify data caching controls"
-          - V8.3.1: "Verify sensitive data in URLs"
+          - V14.1.1: "Verify sensitive data identification"
+          - V14.1.2: "Verify sensitive data protection level requirements"
+          - V14.2.1: "Verify sensitive data not exposed in URL/query string"
+          - V14.3.2: "Verify anti-caching HTTP response headers (Cache-Control: no-store)"
 
     test_procedures:
       manual:
@@ -521,17 +522,21 @@ stride_verification_mappings:
           objective: "Verify query complexity limits"
 
     asvs_requirements:
-      - chapter: V11
-        name: "Business Logic"
+      - chapter: V2
+        name: "Validation and Business Logic"
         requirements:
-          - V11.1.2: "Verify rate limiting"
-          - V11.1.5: "Verify API rate controls"
+          - V2.4.1: "Verify anti-automation / call-rate / quota controls"
 
-      - chapter: V12
-        name: "Files and Resources"
+      - chapter: V5
+        name: "File Handling"
         requirements:
-          - V12.1.1: "Verify file size limits"
-          - V12.5.1: "Verify resource consumption limits"
+          - V5.2.4: "Verify file size quota and per-user file count limits"
+
+      - chapter: V13
+        name: "Configuration"
+        requirements:
+          - V13.1.2: "Verify max concurrent connections and fallback policies"
+          - V13.1.3: "Verify resource-management, timeout, and retry bounds"
 
     test_procedures:
       manual:
@@ -563,23 +568,23 @@ stride_verification_mappings:
 
     wstg_tests:
       primary:
-        - id: WSTG-AUTHZ-01
+        - id: WSTG-ATHZ-01
           name: "Testing Directory Traversal File Include"
           objective: "Verify path traversal protection"
 
-        - id: WSTG-AUTHZ-02
+        - id: WSTG-ATHZ-02
           name: "Testing for Bypassing Authorization Schema"
           objective: "Verify authorization cannot be bypassed"
 
-        - id: WSTG-AUTHZ-03
+        - id: WSTG-ATHZ-03
           name: "Testing for Privilege Escalation"
           objective: "Verify vertical privilege escalation blocked"
 
-        - id: WSTG-AUTHZ-04
+        - id: WSTG-ATHZ-04
           name: "Testing for Insecure Direct Object References"
           objective: "Verify horizontal privilege escalation blocked"
 
-        - id: WSTG-AUTHZ-05
+        - id: WSTG-ATHZ-05
           name: "Testing for OAuth Weaknesses"
           objective: "Verify OAuth implementation security"
 
@@ -604,14 +609,14 @@ stride_verification_mappings:
           objective: "Verify sensitive functions protected"
 
     asvs_requirements:
-      - chapter: V4
-        name: "Access Control"
+      - chapter: V8
+        name: "Authorization"
         requirements:
-          - V4.1.1: "Verify access control design"
-          - V4.1.2: "Verify attribute-based access control"
-          - V4.1.3: "Verify least privilege"
-          - V4.2.1: "Verify sensitive operations protection"
-          - V4.3.1: "Verify admin access restrictions"
+          - V8.1.1: "Verify authorization documentation for function/data access"
+          - V8.2.1: "Verify function-level access restriction"
+          - V8.2.2: "Verify object/data-specific access restriction (anti-IDOR/BOLA)"
+          - V8.3.1: "Verify trusted service-layer authorization enforcement"
+          - V8.4.2: "Verify multi-layer administrative interface access controls"
 
     test_procedures:
       manual:
@@ -643,114 +648,114 @@ cwe_verification_mappings:
   # Injection CWEs
   CWE-89:  # SQL Injection
     name: "Improper Neutralization of Special Elements used in an SQL Command"
-    wstg_tests: [WSTG-INPV-05, WSTG-INPV-05.1, WSTG-INPV-05.2, WSTG-INPV-05.3]
-    mastg_tests: [MASTG-TEST-0051]
-    asvs_requirements: [V5.3.4, V5.3.5]
+    wstg_tests: [WSTG-INPV-05]
+    mastg_tests: [MASTG-TEST-0025]
+    asvs_requirements: [V1.2.4]
 
   CWE-79:  # XSS
     name: "Improper Neutralization of Input During Web Page Generation"
     wstg_tests: [WSTG-INPV-01, WSTG-INPV-02, WSTG-CLNT-01]
-    asvs_requirements: [V5.3.1, V5.3.3]
+    asvs_requirements: [V1.2.1, V1.3.1]
 
   CWE-78:  # OS Command Injection
     name: "Improper Neutralization of Special Elements used in an OS Command"
     wstg_tests: [WSTG-INPV-12]
-    asvs_requirements: [V5.2.4]
+    asvs_requirements: [V1.2.5]
 
   CWE-94:  # Code Injection
     name: "Improper Control of Generation of Code"
     wstg_tests: [WSTG-INPV-11, WSTG-INPV-18]
-    asvs_requirements: [V5.2.5]
+    asvs_requirements: [V1.3.2, V1.5.2]
 
   # Authentication CWEs
   CWE-287:  # Improper Authentication
     name: "Improper Authentication"
     wstg_tests: [WSTG-ATHN-04, WSTG-ATHN-07, WSTG-ATHN-11]
     mastg_tests: [MASTG-TEST-0017, MASTG-TEST-0018]
-    asvs_requirements: [V2.1.1, V2.2.1, V2.8.1]
+    asvs_requirements: [V11.4.4, V6.3.1, V6.5.1]
 
   CWE-306:  # Missing Authentication
     name: "Missing Authentication for Critical Function"
     wstg_tests: [WSTG-ATHN-04, WSTG-APIT-02]
-    asvs_requirements: [V2.1.5]
+    asvs_requirements: [V8.2.1, V8.3.1]
 
   CWE-522:  # Insufficiently Protected Credentials
     name: "Insufficiently Protected Credentials"
     wstg_tests: [WSTG-ATHN-01, WSTG-CRYP-03]
-    mastg_tests: [MASTG-TEST-0001, MASTG-TEST-0002]
-    asvs_requirements: [V2.1.1, V6.2.1]
+    mastg_tests: [MASTG-TEST-0001, MASTG-TEST-0003]
+    asvs_requirements: [V11.4.4, V12.1.1]
 
   # Authorization CWEs
   CWE-284:  # Improper Access Control
     name: "Improper Access Control"
-    wstg_tests: [WSTG-AUTHZ-02, WSTG-AUTHZ-03, WSTG-AUTHZ-04]
-    asvs_requirements: [V4.1.1, V4.1.2, V4.1.3]
+    wstg_tests: [WSTG-ATHZ-02, WSTG-ATHZ-03, WSTG-ATHZ-04]
+    asvs_requirements: [V8.1.1, V8.2.1, V8.3.1]
 
   CWE-863:  # Incorrect Authorization
     name: "Incorrect Authorization"
-    wstg_tests: [WSTG-AUTHZ-02, WSTG-AUTHZ-03]
-    asvs_requirements: [V4.2.1, V4.2.2]
+    wstg_tests: [WSTG-ATHZ-02, WSTG-ATHZ-03]
+    asvs_requirements: [V8.2.2, V3.5.1]
 
   CWE-269:  # Improper Privilege Management
     name: "Improper Privilege Management"
-    wstg_tests: [WSTG-AUTHZ-03, WSTG-IDNT-01]
-    asvs_requirements: [V4.1.3, V4.3.1]
+    wstg_tests: [WSTG-ATHZ-03, WSTG-IDNT-01]
+    asvs_requirements: [V8.4.2, V8.2.1]
 
   # Cryptography CWEs
   CWE-327:  # Broken Crypto
     name: "Use of a Broken or Risky Cryptographic Algorithm"
     wstg_tests: [WSTG-CRYP-04]
     mastg_tests: [MASTG-TEST-0013, MASTG-TEST-0014]
-    asvs_requirements: [V6.2.1, V6.2.2]
+    asvs_requirements: [V11.3.1, V11.3.2]
 
   CWE-311:  # Missing Encryption
     name: "Missing Encryption of Sensitive Data"
     wstg_tests: [WSTG-CRYP-01, WSTG-CRYP-03]
     mastg_tests: [MASTG-TEST-0001]
-    asvs_requirements: [V6.1.1, V8.1.1]
+    asvs_requirements: [V12.1.1, V14.1.2]
 
   # Information Disclosure CWEs
   CWE-200:  # Exposure of Sensitive Info
     name: "Exposure of Sensitive Information to an Unauthorized Actor"
     wstg_tests: [WSTG-INFO-05, WSTG-ERRH-01, WSTG-ERRH-02]
-    mastg_tests: [MASTG-TEST-0002]
-    asvs_requirements: [V8.1.1, V8.3.1]
+    mastg_tests: [MASTG-TEST-0003]
+    asvs_requirements: [V14.1.1, V14.2.1]
 
   CWE-209:  # Error Message Info Disclosure
     name: "Generation of Error Message Containing Sensitive Information"
     wstg_tests: [WSTG-ERRH-01, WSTG-ERRH-02]
-    asvs_requirements: [V7.4.1]
+    asvs_requirements: [V16.5.1]
 
   CWE-532:  # Insertion of Sensitive Info into Log File
     name: "Insertion of Sensitive Information into Log File"
     wstg_tests: [WSTG-CONF-09]
-    mastg_tests: [MASTG-TEST-0002]
-    asvs_requirements: [V7.1.2]
+    mastg_tests: [MASTG-TEST-0003]
+    asvs_requirements: [V16.2.5]
 
 # ============================================================================
 # Verification Test Metadata
 # ============================================================================
 
 verification_metadata:
-  version: "1.0.0"
-  last_updated: "2024-12-26"
+  version: "1.1.0"
+  last_updated: "2026-11-30"
   sources:
     wstg:
       version: "5.0-dev"
       url: "https://github.com/OWASP/wstg"
-      test_count: 107
+      test_count: 109
     mastg:
       version: "latest"
       url: "https://github.com/OWASP/owasp-mastg"
-      test_count: 82
+      test_count: 92
     asvs:
-      version: "5.0"
+      version: "5.0.0"
       url: "https://github.com/OWASP/ASVS"
-      requirement_count: 286
+      requirement_count: 345
   stride_coverage:
     S: ["ATHN", "SESS", "IDNT"]
     T: ["INPV", "CRYP", "SESS"]
     R: ["BUSL", "CONF"]
-    I: ["INFO", "ERRH", "CRYP", "AUTHZ"]
+    I: ["INFO", "ERRH", "CRYP", "ATHZ"]
     D: ["INPV", "BUSL", "CONF"]
-    E: ["AUTHZ", "IDNT", "SESS"]
+    E: ["ATHZ", "IDNT", "SESS"]

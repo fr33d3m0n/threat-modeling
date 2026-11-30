@@ -1,4 +1,4 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # Phase 1: Project Understanding
 
@@ -86,29 +86,29 @@ ls ./Risk_Assessment_Report/.phase_working/ 2>/dev/null || echo "Will create"
 
 ⛔ PLANNING CHECK
 - Sub-tasks decomposed? [YES/NO]
-- Ready to execute TaskCreate? [YES/NO]
+- Ready to enter S3-EXECUTING (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-01`)? [YES/NO]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-**Step 3**: ⚠️ `TaskCreate` ALL sub-tasks before implementation (MANDATORY).
+**Step 3**: Confirm the phase sub-tasks in the execution plan and transition TESM to `S3-EXECUTING` (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-01`); mirror on the host task list only per `SKILL.md` "Task Surface Sync".
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-### ⚡ EXECUTION — TaskUpdate(in_progress) → Execute → Verify → TaskUpdate(completed) | Fail → Retry 3x → CHECKPOINT
+### ⚡ EXECUTION — S3-EXECUTING → Execute → Verify → S4-REFLECTING | Fail → Retry 3x → CHECKPOINT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 **Output Order** (CRITICAL):
-1. **Write YAML first**: `.phase_working/{SESSION_ID}/data/P1_project_context.yaml`
-2. **Write MD second**: `.phase_working/{SESSION_ID}/reports/P1-PROJECT-UNDERSTANDING.md`
+1. **Write YAML first**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml`
+2. **Write MD second**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P1-PROJECT-UNDERSTANDING.md`
 
 **Key Commands**:
 ```bash
 # P1.0 Three-layer discovery (path is positional argument, not --project-root)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/module_discovery.py . --p1-discovery --output-yaml \
-  > .phase_working/{SESSION_ID}/data/P1_static_discovery.yaml
+python ${CLAUDE_SKILL_DIR}/scripts/module_discovery.py . --p1-discovery --output-yaml \
+  > Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_static_discovery.yaml
 # Note: "." means current project directory, can also use absolute path like /path/to/project
 
 # P1.5 Validation
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --validate --phase 1 --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --validate --phase 1 --root .
 ```
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -143,8 +143,8 @@ python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --validate --phase
 
 ### ⚠️ Dual Output (YAML first → MD second)
 
-1. **YAML** (PRIMARY): `.phase_working/{SESSION_ID}/data/P1_project_context.yaml`
-2. **MD** (SECONDARY): `.phase_working/{SESSION_ID}/reports/P1-PROJECT-UNDERSTANDING.md`
+1. **YAML** (PRIMARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml`
+2. **MD** (SECONDARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P1-PROJECT-UNDERSTANDING.md`
 - ❌ Writing only .md without .yaml | ✅ .yaml is the authoritative data source
 
 ### Required Data Sections in YAML
@@ -161,11 +161,11 @@ python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --validate --phase
 ### Validation Gate
 
 Phase 1 CANNOT complete until:
-1. `.phase_working/{SESSION_ID}/data/P1_project_context.yaml` exists and is valid YAML
+1. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_project_context.yaml` exists and is valid YAML
 2. `discovery_checklist` has all 14 entry types with `scanned: true`
 3. Every module has `security_level` assigned
 4. Every entry point has unique ID (EP-xxx format)
-5. `.phase_working/{SESSION_ID}/reports/P1-PROJECT-UNDERSTANDING.md` exists
+5. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P1-PROJECT-UNDERSTANDING.md` exists
 
 ---
 
@@ -247,17 +247,19 @@ P1.5 (Script+LLM)    Validation & Coverage Confidence
 │    l2_contribution = max(l2_dir_conf, l2_import_conf) * 0.3                 │
 │    base_confidence = min(0.95, l1_contribution + l2_contribution + 0.05)    │
 │    uncertainty_penalty = min(0.20, dynamic_count * 0.02 + high_risk * 0.03) │
-│    tool_boost = sum(available_tools.boost), capped at 0.15                  │
+│    tool_boost = sum(executed_grounded_tools.boost), capped at 0.15         │
+│                 (0.0 when tools are merely installed without executed        │
+│                  evidence matching scanned project paths)                    │
 │                                                                              │
 │  Weight Distribution:                                                        │
 │    • Layer 1 (Deterministic): 60% weight                                    │
 │    • Layer 2 (Heuristic): 30% weight                                        │
 │    • Baseline: +5% minimum confidence                                        │
 │                                                                              │
-│  Enhanced Tools (when available):                                            │
-│    • Semgrep: +0.10 confidence boost (framework-native detection)           │
-│    • OWASP Noir: +0.15 confidence boost (LLM-enhanced discovery)            │
-│    • CodeQL: +0.12 confidence boost (deep dataflow analysis)                │
+│  Enhanced Tools (ONLY when executed with grounded path evidence):            │
+│    • Semgrep: up to +0.10 confidence boost (framework-native detection)      │
+│    • OWASP Noir: up to +0.15 confidence boost (LLM-enhanced discovery)       │
+│    • CodeQL: up to +0.12 confidence boost (deep dataflow analysis)           │
 │                                                                              │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -271,15 +273,15 @@ P1.5 (Script+LLM)    Validation & Coverage Confidence
 ```bash
 # NEW: Full three-layer P1 discovery with YAML output
 # Usage: module_discovery.py <path> [options]  (path is positional argument)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/module_discovery.py . --p1-discovery --output-yaml \
-  > .phase_working/{SESSION_ID}/data/P1_static_discovery.yaml
+python ${CLAUDE_SKILL_DIR}/scripts/module_discovery.py . --p1-discovery --output-yaml \
+  > Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_static_discovery.yaml
 ```
 
 ### Error Handling
 
 | Error | Cause | Recovery Action |
 |-------|-------|-----------------|
-| Script not found | Missing module_discovery.py | Use `${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/module_discovery.py` with correct path |
+| Script not found | Missing module_discovery.py | Use `${CLAUDE_SKILL_DIR}/scripts/module_discovery.py` with correct path |
 | Python error | Missing dependencies | Install: `pip install pyyaml` |
 | Empty output | No files found | Verify project path, check permissions |
 | Timeout | Large project | Add `--summary-only` flag, increase timeout |
@@ -310,11 +312,11 @@ The three-layer discovery produces:
 **Correct Pattern**:
 ```bash
 # Step 1: Run full P1 discovery (path is the first positional argument)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/module_discovery.py . --p1-discovery --output-yaml \
-  > .phase_working/{SESSION_ID}/data/P1_static_discovery.yaml
+python ${CLAUDE_SKILL_DIR}/scripts/module_discovery.py . --p1-discovery --output-yaml \
+  > Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_static_discovery.yaml
 
 # Step 2: Check coverage confidence
-grep "overall_confidence" .phase_working/{SESSION_ID}/data/P1_static_discovery.yaml
+grep "overall_confidence" Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P1_static_discovery.yaml
 ```
 
 **Record from output**:
@@ -389,10 +391,10 @@ When `llm_action_required == true`:
 ```bash
 # Step 1: LLM executes recommended commands (replace {project_path} with actual path)
 # For Semgrep:
-semgrep --config auto --json --output .phase_working/{SESSION_ID}/data/semgrep_routes.json {project_path}
+semgrep --config auto --json --output Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/semgrep_routes.json {project_path}
 
 # For OWASP Noir:
-noir -b {project_path} -f json -o .phase_working/{SESSION_ID}/data/noir_endpoints.json
+noir -b {project_path} -f json -o Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/noir_endpoints.json
 ```
 
 ### Result Integration
@@ -439,7 +441,7 @@ When enhanced tools successfully execute:
 **Output**: `yaml:doc_analysis`
 
 ```yaml:doc_analysis
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0 (20261130b)"
 phase: 1
 sub_phase: "P1.1"
 analyzed_at: "ISO8601"
@@ -662,7 +664,7 @@ For projects that don't fit standard patterns (SDK/libraries, data pipelines, ba
 ```bash
 # Skip if P1.0 layer3_dynamic_indicators.total_count == 0
 # Run only for deeper analysis of HIGH risk indicators
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/module_discovery.py . --detect-dynamic --pretty
+python ${CLAUDE_SKILL_DIR}/scripts/module_discovery.py . --detect-dynamic --pretty
 ```
 
 ### Layer 3 Indicator Types
@@ -691,7 +693,7 @@ If `layer3_dynamic_indicators.total_count > 0`:
 **Run to validate alignment between discovery sources**:
 
 ```bash
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p1-source-alignment --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --p1-source-alignment --root .
 ```
 
 ### Three Sources Compared
@@ -717,7 +719,7 @@ python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --p1-source-alignm
 ### Output: P1_source_alignment.yaml
 
 ```yaml
-schema_version: "3.2.0 (20260512a)"
+schema_version: "3.3.0 (20261130b)"
 overall_alignment_score: 0.82
 alignment_by_category:
   entry_points:
@@ -737,7 +739,7 @@ alignment_by_category:
 **Run after completing P1.4**:
 
 ```bash
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --validate --phase 1 --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --validate --phase 1 --root .
 ```
 
 **Validation Rules**:
@@ -746,7 +748,7 @@ python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --validate --phase
 |------|----------|
 | All code files analyzed | BLOCKING |
 | All documented modules verified | BLOCKING |
-| All 14 entry types scanned | WARNING |
+| All 14 entry types scanned | BLOCKING |
 | Entry point ID uniqueness | BLOCKING |
 | Module count consistency | WARNING |
 | Coverage confidence >= 0.70 | WARNING |

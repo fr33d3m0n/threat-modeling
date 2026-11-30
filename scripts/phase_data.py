@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
+# Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
 
 """
 Phase Data Manager for STRIDE Threat Modeling Workflow.
@@ -50,22 +50,105 @@ Output: JSON format for integration with threat modeling workflow.
 """
 
 import argparse
+import contextlib
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
+import hashlib
+from html.parser import HTMLParser
 import json
 import os
 import re
+import shlex
 import sys
+import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any, Set, Tuple
 import yaml
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+sys.modules.setdefault("phase_data", sys.modules[__name__])
+
+from stride_lib import (
+    _LAST_EXTRACTED_CANONICAL_DIGEST,
+    _PHASE_DATA_CACHE,
+    _VALIDATION_DATA_OVERRIDE,
+)
+from stride_lib.io_safe import (
+    MAX_YAML_ALIASES,
+    MAX_YAML_BYTES,
+    MAX_YAML_DEPTH,
+    MAX_YAML_NODES,
+    _PHASE_META_KEYS,
+    _SafeUniqueLoader,
+    _assert_safe_path,
+    _check_explicit_mapping_keys,
+    _check_unique_mapping_keys,
+    _evict_phase_cache,
+    _safe_load_yaml_unique,
+    _safe_read_bytes,
+    _unwrap_blocks,
+    safe_load_yaml_bounded,
+)
+from stride_lib.locks import LOCK_ORDER_HIERARCHY, _file_lock, _shared_lock_registry
+from stride_lib.paths import (
+    _safe_session_dir,
+    _safe_subdir,
+    _safe_working_root,
+    _validate_session_id,
+    ensure_directories,
+    get_current_session_dir,
+    get_phase_data_dir,
+    get_phase_working_dir,
+)
+from stride_lib.replay_fsm import (
+    _compute_canonical_payload_sha256,
+    _reopen_session_queue_if_managed,
+    _rollback_completed_session_if_owned,
+)
+from stride_lib.session_store import (
+    _call_update_session_meta,
+    _detect_legacy_session,
+    _ensure_session_task_queue,
+    _generate_session_id,
+    _load_session_meta,
+    _save_session_meta,
+    _update_session_meta,
+    check_session,
+    create_session,
+    finalize_p8r_session,
+    init_session,
+    list_sessions,
+    load_session,
+    migrate_legacy_session,
+    resume_session,
+    update_session,
+)
+from stride_lib.validators import (
+    PROSE_FALLBACK_REMOVED,
+    collect_gap_refs_from_risk,
+    extract_excluded_from_phase_data,
+    extract_excluded_sets_from_p6,
+    extract_threat_ids_from_phase_data,
+    extract_vr_ids_from_phase_data,
+    extract_vr_mapping_from_phase_data,
+    validate_cp2_vr_threat_refs,
+    validate_cp3_report_conservation,
+)
 
 
 # ============================================================================
 # Configuration
 # ============================================================================
 
-SCHEMA_VERSION = "3.2.0"
-SESSION_SCHEMA_VERSION = "3.2.0"  # Version for session management
+SCHEMA_VERSION = "3.3.0"
+SESSION_SCHEMA_VERSION = "3.3.0"  # Version for session management
 
 # Standard YAML block names per phase (from WORKFLOW.md v2.2.2)
 # NOTE: l1_coverage is EMBEDDED inside data_flows block, not extracted separately
@@ -99,13 +182,13 @@ PHASE_DEPENDENCIES = {
     2: {"requires": [1], "query": "--query --phase 1 --summary", "description": "Requires entry points from P1"},
     3: {"requires": [2], "query": "--query --phase 2 --summary", "description": "Requires DFD elements from P2"},
     4: {"requires": [1, 2, 3], "query": "--aggregate --phases 1,2,3 --format summary", "description": "Requires discovery, DFD, and trust boundaries"},
-    5: {"requires": [2], "query": "--query --phase 2 --type dfd", "description": "Requires DFD for STRIDE analysis"},
+    5: {"requires": [2, 3, 4], "query": "--aggregate --phases 2,3,4 --format summary", "description": "Requires DFD, trust boundaries, and security gaps for STRIDE analysis"},
     6: {"requires": [5], "query": "--query --phase 5 --summary", "description": "Requires threat inventory from P5"},
     7: {"requires": [6], "query": "--query --phase 6 --summary", "description": "Requires validated risks from P6"},
     8: {"requires": [1, 2, 3, 4, 5, 6, 7], "query": "--aggregate --phases 1,2,3,4,5,6,7 --format summary", "description": "Requires all phases for final report"},
 }
 
-# Entry point types for discovery checklist validation
+# Entry point types for discovery checklist validation (14 canonical types aligned with P1 & data-model)
 ENTRY_POINT_TYPES = [
     "rest_api",
     "internal_api",
@@ -117,6 +200,10 @@ ENTRY_POINT_TYPES = [
     "file_upload",
     "health_endpoints",
     "debug_endpoints",
+    "llm_gateway",
+    "model_endpoint",
+    "rag_pipeline",
+    "agent_tool",
 ]
 
 # YAML block extraction pattern
@@ -151,7 +238,7 @@ ID_PATTERNS = {
     'security_gap': re.compile(r'^GAP-\d{3}$'),              # GAP-001
 
     # P5 Threat Patterns
-    'threat': re.compile(r'^T-[STRIDE]-[A-Z]+-\d{3}-\d{3}$'),  # T-S-P-001-001
+    'threat': re.compile(r'^T-[STRIDE]-(?:[A-Z]+-)?[A-Z0-9]+-\d{3}-\d{3}$'),  # T-S-P-001-001 / T-S-EP-API-001-001
     'threat_alt': re.compile(r'^T-[STRIDE]-[A-Z]+\d+-\d{3}$'), # T-S-P1-001 (legacy format)
 
     # P6 Risk Patterns
@@ -312,1005 +399,34 @@ YAML_REQUIRED_FIELDS = {
 # Directory Structure Management
 # ============================================================================
 
-def get_phase_working_dir(project_root: str) -> Path:
-    """Get the .phase_working directory path."""
-    return Path(project_root) / "Risk_Assessment_Report" / ".phase_working"
-
-
-def _validate_session_id(session_id: str) -> bool:
-    """Validate session_id to prevent path traversal. Returns True if safe."""
-    if not session_id:
-        return False
-    if '..' in session_id or '/' in session_id or '\\' in session_id:
-        return False
-    return True
-
-
-def get_phase_data_dir(project_root: str, session_id: Optional[str] = None) -> Path:
-    """
-    Get the phase data directory path.
-
-    If session_id is provided, returns the session-specific data directory.
-    If not provided, attempts to get the current active session's data directory.
-    Falls back to legacy structure if no session exists.
-
-    Args:
-        project_root: Project root directory
-        session_id: Optional specific session ID
-
-    Returns:
-        Path to the data directory
-    """
-    phase_working = get_phase_working_dir(project_root)
-
-    # If session_id provided, use that session's data directory
-    if session_id:
-        if not _validate_session_id(session_id):
-            print(f"Warning: Invalid session_id rejected: {session_id!r}", file=sys.stderr)
-            return phase_working / "data"
-        return phase_working / session_id / "data"
-
-    # Try to get current session
-    current_session_dir = get_current_session_dir(project_root)
-    if current_session_dir:
-        return current_session_dir / "data"
-
-    # Fallback to legacy structure (phase_data/) - deprecated, use data/ for new sessions
-    # NOTE: This fallback exists only for backward compatibility with pre-3.0 sessions
-    legacy_path = phase_working / "phase_data"
-    if legacy_path.exists():
-        return legacy_path
-    # For new sessions without SESSION_ID, still use data/ subdirectory naming convention
-    return phase_working / "data"
-
-
-def get_current_session_dir(project_root: str) -> Optional[Path]:
-    """
-    Get the current active session directory.
-
-    Reads _session_meta.yaml to find the current active session.
-
-    Args:
-        project_root: Project root directory
-
-    Returns:
-        Path to the current session directory, or None if no active session
-    """
-    phase_working = get_phase_working_dir(project_root)
-    meta_file = phase_working / "_session_meta.yaml"
-
-    if not meta_file.exists():
-        return None
-
+def _atomic_dump_yaml(target_path: Path, data: Any, sort_keys: bool = False) -> None:
+    """Atomically write YAML via same-directory temp file + os.replace and invalidate cache."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    mode = target_path.stat().st_mode & 0o7777 if target_path.exists() else None
     try:
-        with open(meta_file, "r", encoding="utf-8") as f:
-            meta = yaml.safe_load(f)
-
-        if not meta:
-            return None
-
-        current_session = meta.get("current_session", {})
-        session_id = current_session.get("session_id")
-
-        if not session_id:
-            return None
-
-        session_dir = phase_working / session_id
-        if session_dir.exists():
-            return session_dir
-
-    except (yaml.YAMLError, IOError) as e:
-        print(f"Warning: Failed to read session metadata: {e}", file=sys.stderr)
-
-    return None
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+            encoding="utf-8",
+        ) as f:
+            tmp_path = Path(f.name)
+            yaml.safe_dump(data, f, allow_unicode=True, default_flow_style=False, sort_keys=sort_keys)
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
+        os.replace(tmp_path, target_path)
+        _evict_phase_cache(target_path)
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                tmp_path.unlink()
 
 
-def ensure_directories(project_root: str, session_id: Optional[str] = None) -> Dict[str, Path]:
-    """
-    Ensure all required directories exist.
-
-    Args:
-        project_root: Project root directory
-        session_id: Optional session ID for session-specific directories
-
-    Returns:
-        Dict with directory paths
-    """
-    phase_working = get_phase_working_dir(project_root)
-    phase_working.mkdir(parents=True, exist_ok=True)
-
-    # L9: Also ensure reports/ subdirectory exists per WORKFLOW.md
-    report_dir = Path(project_root) / "Risk_Assessment_Report"
-    report_dir.mkdir(parents=True, exist_ok=True)
-
-    if session_id:
-        # Session-specific structure
-        session_dir = phase_working / session_id
-        data_dir = session_dir / "data"
-        session_dir.mkdir(parents=True, exist_ok=True)
-        data_dir.mkdir(parents=True, exist_ok=True)
-        return {
-            "phase_working": phase_working,
-            "session_dir": session_dir,
-            "phase_data": data_dir,
-        }
-    else:
-        # Legacy structure or auto-detect current session
-        current_session_dir = get_current_session_dir(project_root)
-        if current_session_dir:
-            data_dir = current_session_dir / "data"
-            data_dir.mkdir(parents=True, exist_ok=True)
-            return {
-                "phase_working": phase_working,
-                "session_dir": current_session_dir,
-                "phase_data": data_dir,
-            }
-        else:
-            # Fallback: check if legacy phase_data/ exists, otherwise use data/
-            legacy_data = phase_working / "phase_data"
-            if legacy_data.exists():
-                # Legacy backward compatibility
-                return {
-                    "phase_working": phase_working,
-                    "phase_data": legacy_data,
-                }
-            else:
-                # New default: use data/ subdirectory
-                phase_data = phase_working / "data"
-                phase_data.mkdir(parents=True, exist_ok=True)
-                return {
-                    "phase_working": phase_working,
-                    "phase_data": phase_data,
-                }
-
-
+# Session Management & Conservation Helpers (unpacked under stride_lib/)
 # ============================================================================
-# Session Management (Multi-Version)
-# ============================================================================
-
-def _generate_session_id(project_name: str) -> str:
-    """
-    Generate a session ID in the format {PROJECT}-YYYYMMDD_HHMMSS.
-
-    Args:
-        project_name: Project name (will be uppercased and normalized)
-
-    Returns:
-        Session ID string
-    """
-    # Normalize project name: uppercase, replace spaces/underscores with hyphens
-    normalized = project_name.upper().replace("_", "-").replace(" ", "-")
-    # Remove consecutive hyphens
-    while "--" in normalized:
-        normalized = normalized.replace("--", "-")
-    # Remove leading/trailing hyphens
-    normalized = normalized.strip("-")
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return f"{normalized}_{timestamp}"
-
-
-def _detect_legacy_session(project_root: str) -> bool:
-    """
-    Detect legacy single-file session structure.
-
-    Legacy structure has:
-    - .phase_working/_session.yaml (not in a subdirectory)
-    - .phase_working/phase_data/ directory
-
-    New structure has:
-    - .phase_working/_session_meta.yaml
-    - .phase_working/{SESSION_ID}/_session.yaml
-    - .phase_working/{SESSION_ID}/data/
-
-    Args:
-        project_root: Project root directory
-
-    Returns:
-        True if legacy structure detected, False otherwise
-    """
-    phase_working = get_phase_working_dir(project_root)
-
-    # Check for legacy _session.yaml at top level
-    legacy_session = phase_working / "_session.yaml"
-    legacy_data = phase_working / "phase_data"
-
-    # Check for new structure markers
-    new_meta = phase_working / "_session_meta.yaml"
-
-    # Legacy if: has old _session.yaml AND phase_data/ AND no _session_meta.yaml
-    if legacy_session.exists() and legacy_data.exists() and not new_meta.exists():
-        return True
-
-    return False
-
-
-def _load_session_meta(project_root: str) -> Optional[Dict]:
-    """
-    Load the global session metadata file.
-
-    Args:
-        project_root: Project root directory
-
-    Returns:
-        Session metadata dict, or None if not found
-    """
-    meta_file = get_phase_working_dir(project_root) / "_session_meta.yaml"
-
-    if not meta_file.exists():
-        return None
-
-    try:
-        with open(meta_file, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
-    except (yaml.YAMLError, IOError) as e:
-        print(f"Warning: {e}", file=sys.stderr)
-        return None
-
-
-def _save_session_meta(project_root: str, meta: Dict) -> None:
-    """
-    Save the global session metadata file.
-
-    Args:
-        project_root: Project root directory
-        meta: Session metadata dict
-    """
-    phase_working = get_phase_working_dir(project_root)
-    phase_working.mkdir(parents=True, exist_ok=True)
-    meta_file = phase_working / "_session_meta.yaml"
-
-    with open(meta_file, "w", encoding="utf-8") as f:
-        yaml.dump(meta, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
-
-
-def _update_session_meta(
-    project_root: str,
-    session_id: str,
-    project_name: str,
-    action: str,
-    current_phase: Optional[int] = None,
-    phases_completed: Optional[List[int]] = None
-) -> None:
-    """
-    Update global _session_meta.yaml.
-
-    Args:
-        project_root: Project root directory
-        session_id: Session ID
-        project_name: Project name
-        action: Action type - "create", "resume", "update", "complete", "abort"
-        current_phase: Optional current phase number
-        phases_completed: Optional list of completed phases
-    """
-    now = datetime.now().isoformat()
-    meta = _load_session_meta(project_root)
-
-    if not meta:
-        # Initialize new meta structure
-        meta = {
-            "schema_version": SESSION_SCHEMA_VERSION,
-            "project_name": project_name,
-            "current_session": None,
-            "sessions": [],
-            "last_completed": None,
-        }
-
-    # Update project name (use provided or keep existing)
-    if project_name:
-        meta["project_name"] = project_name
-
-    # Find existing session entry
-    session_entry = None
-    for s in meta.get("sessions", []):
-        if s.get("session_id") == session_id:
-            session_entry = s
-            break
-
-    if action == "create":
-        # Create new session entry
-        new_entry = {
-            "session_id": session_id,
-            "status": "in_progress",
-            "phases_completed": phases_completed or [],
-            "started_at": now,
-            "ended_at": None,
-        }
-        meta["sessions"].append(new_entry)
-
-        # Set as current session
-        meta["current_session"] = {
-            "session_id": session_id,
-            "status": "in_progress",
-            "current_phase": current_phase or 1,
-            "started_at": now,
-        }
-
-    elif action == "resume":
-        if session_entry:
-            session_entry["status"] = "in_progress"
-            meta["current_session"] = {
-                "session_id": session_id,
-                "status": "in_progress",
-                "current_phase": current_phase or session_entry.get("phases_completed", [])[-1] + 1 if session_entry.get("phases_completed") else 1,
-                "started_at": session_entry.get("started_at", now),
-            }
-
-    elif action == "update":
-        if session_entry:
-            if phases_completed:
-                session_entry["phases_completed"] = sorted(list(set(phases_completed)))
-            if current_phase:
-                if meta.get("current_session", {}).get("session_id") == session_id:
-                    meta["current_session"]["current_phase"] = current_phase
-
-    elif action == "complete":
-        if session_entry:
-            session_entry["status"] = "completed"
-            session_entry["ended_at"] = now
-            if phases_completed:
-                session_entry["phases_completed"] = sorted(list(set(phases_completed)))
-            meta["last_completed"] = session_id
-            if meta.get("current_session", {}).get("session_id") == session_id:
-                meta["current_session"] = None
-
-    elif action == "abort":
-        if session_entry:
-            session_entry["status"] = "aborted"
-            session_entry["ended_at"] = now
-            if meta.get("current_session", {}).get("session_id") == session_id:
-                meta["current_session"] = None
-
-    _save_session_meta(project_root, meta)
-
-
-def check_session(project_root: str) -> Dict:
-    """
-    Check for incomplete sessions and return status.
-
-    Scans for sessions with status "in_progress" and returns detailed info.
-
-    Args:
-        project_root: Project root directory
-
-    Returns:
-        Dict with session status:
-        - has_incomplete: bool
-        - incomplete_sessions: list of incomplete session info
-        - current_session: current active session info or None
-        - legacy_detected: bool if legacy structure found
-    """
-    result = {
-        "has_incomplete": False,
-        "incomplete_sessions": [],
-        "current_session": None,
-        "legacy_detected": False,
-        "total_sessions": 0,
-    }
-
-    # Check for legacy structure
-    if _detect_legacy_session(project_root):
-        result["legacy_detected"] = True
-        phase_working = get_phase_working_dir(project_root)
-        legacy_session = phase_working / "_session.yaml"
-
-        try:
-            with open(legacy_session, "r", encoding="utf-8") as f:
-                legacy_data = yaml.safe_load(f)
-            if legacy_data:
-                result["has_incomplete"] = True
-                result["incomplete_sessions"].append({
-                    "session_id": legacy_data.get("session_id", "legacy"),
-                    "type": "legacy",
-                    "project_name": legacy_data.get("project_name"),
-                    "current_phase": legacy_data.get("current_phase", 1),
-                    "phases_completed": legacy_data.get("phases_completed", []),
-                    "started_at": legacy_data.get("started_at"),
-                    "message": "Legacy single-file session detected. Use --migrate-session to upgrade.",
-                })
-        except (yaml.YAMLError, IOError) as e:
-            print(f"Warning: {e}", file=sys.stderr)
-
-        return result
-
-    # Check new session structure
-    meta = _load_session_meta(project_root)
-    if not meta:
-        return result
-
-    result["total_sessions"] = len(meta.get("sessions", []))
-
-    # Get current session
-    if meta.get("current_session"):
-        result["current_session"] = meta["current_session"]
-
-    # Find all incomplete sessions
-    for session in meta.get("sessions", []):
-        if session.get("status") == "in_progress":
-            result["has_incomplete"] = True
-            session_info = {
-                "session_id": session.get("session_id"),
-                "type": "multi_version",
-                "phases_completed": session.get("phases_completed", []),
-                "started_at": session.get("started_at"),
-            }
-
-            # Load session-specific data for more details
-            session_dir = get_phase_working_dir(project_root) / session.get("session_id", "")
-            session_file = session_dir / "_session.yaml"
-            if session_file.exists():
-                try:
-                    with open(session_file, "r", encoding="utf-8") as f:
-                        session_data = yaml.safe_load(f)
-                    if session_data:
-                        session_info["current_phase"] = session_data.get("current_phase", 1)
-                        session_info["project_name"] = session_data.get("project_name")
-                except (yaml.YAMLError, IOError) as e:
-                    print(f"Warning: {e}", file=sys.stderr)
-
-            result["incomplete_sessions"].append(session_info)
-
-    return result
-
-
-def create_session(project_name: str, project_path: str) -> Dict:
-    """
-    Create a new session with subdirectory structure.
-
-    Creates:
-    - .phase_working/_session_meta.yaml (updated)
-    - .phase_working/{SESSION_ID}/_session.yaml
-    - .phase_working/{SESSION_ID}/data/
-
-    Args:
-        project_name: Project name
-        project_path: Project path
-
-    Returns:
-        Dict with session creation result
-    """
-    session_id = _generate_session_id(project_name)
-    now = datetime.now().isoformat()
-
-    # Create directory structure
-    dirs = ensure_directories(project_path, session_id)
-
-    # Create session-specific _session.yaml
-    session_data = {
-        "schema_version": SCHEMA_VERSION,
-        "session_id": session_id,
-        "project_name": project_name,
-        "project_path": project_path,
-        "started_at": now,
-        "skill_version": SCHEMA_VERSION,
-        "phases_completed": [],
-        "current_phase": 1,
-        "last_updated": now,
-        "extraction_status": {
-            f"phase{i}": {"extracted": False, "entities": 0}
-            for i in range(1, 9)
-        },
-    }
-
-    session_file = dirs["session_dir"] / "_session.yaml"
-    with open(session_file, "w", encoding="utf-8") as f:
-        yaml.dump(session_data, f, allow_unicode=True, default_flow_style=False)
-
-    # Update global session meta
-    _update_session_meta(
-        project_path,
-        session_id,
-        project_name,
-        "create",
-        current_phase=1,
-        phases_completed=[]
-    )
-
-    return {
-        "status": "success",
-        "action": "create_session",
-        "session_id": session_id,
-        "session_dir": str(dirs["session_dir"]),
-        "data_dir": str(dirs["phase_data"]),
-        "project_name": project_name,
-        "message": f"Session created: {session_id}",
-    }
-
-
-def resume_session(project_root: str, session_id: Optional[str] = None) -> Dict:
-    """
-    Resume an incomplete session.
-
-    If session_id is not provided, resumes the most recent incomplete session.
-
-    Args:
-        project_root: Project root directory
-        session_id: Optional specific session ID to resume
-
-    Returns:
-        Dict with resume result
-    """
-    # Check for incomplete sessions
-    check_result = check_session(project_root)
-
-    if not check_result["has_incomplete"]:
-        return {
-            "status": "error",
-            "action": "resume_session",
-            "message": "No incomplete sessions found to resume.",
-        }
-
-    # Handle legacy session
-    if check_result["legacy_detected"] and not session_id:
-        return {
-            "status": "error",
-            "action": "resume_session",
-            "message": "Legacy session detected. Use --migrate-session first to convert to new format.",
-            "legacy_info": check_result["incomplete_sessions"][0] if check_result["incomplete_sessions"] else None,
-        }
-
-    # Find session to resume
-    target_session = None
-
-    if session_id:
-        # Find specific session
-        for s in check_result["incomplete_sessions"]:
-            if s["session_id"] == session_id:
-                target_session = s
-                break
-        if not target_session:
-            return {
-                "status": "error",
-                "action": "resume_session",
-                "message": f"Session '{session_id}' not found or not incomplete.",
-                "available_sessions": [s["session_id"] for s in check_result["incomplete_sessions"]],
-            }
-    else:
-        # Get most recent incomplete (last in list, sorted by started_at)
-        incomplete = sorted(
-            check_result["incomplete_sessions"],
-            key=lambda x: x.get("started_at", ""),
-            reverse=True
-        )
-        if incomplete:
-            target_session = incomplete[0]
-
-    if not target_session:
-        return {
-            "status": "error",
-            "action": "resume_session",
-            "message": "No resumable session found.",
-        }
-
-    # Resume the session
-    target_id = target_session["session_id"]
-
-    # Update session meta
-    meta = _load_session_meta(project_root)
-    if meta:
-        for s in meta.get("sessions", []):
-            if s.get("session_id") == target_id:
-                current_phase = max(s.get("phases_completed", [0])) + 1 if s.get("phases_completed") else 1
-                break
-        else:
-            current_phase = target_session.get("current_phase", 1)
-
-        _update_session_meta(
-            project_root,
-            target_id,
-            target_session.get("project_name", ""),
-            "resume",
-            current_phase=current_phase
-        )
-
-    # Load session data
-    session_dir = get_phase_working_dir(project_root) / target_id
-    session_file = session_dir / "_session.yaml"
-
-    session_data = None
-    if session_file.exists():
-        try:
-            with open(session_file, "r", encoding="utf-8") as f:
-                session_data = yaml.safe_load(f)
-        except (yaml.YAMLError, IOError) as e:
-            print(f"Warning: {e}", file=sys.stderr)
-
-    return {
-        "status": "success",
-        "action": "resume_session",
-        "session_id": target_id,
-        "session_dir": str(session_dir),
-        "current_phase": session_data.get("current_phase") if session_data else target_session.get("current_phase", 1),
-        "phases_completed": session_data.get("phases_completed") if session_data else target_session.get("phases_completed", []),
-        "project_name": session_data.get("project_name") if session_data else target_session.get("project_name"),
-        "message": f"Session resumed: {target_id}",
-    }
-
-
-def migrate_legacy_session(project_root: str) -> Dict:
-    """
-    Migrate legacy session to new multi-version structure.
-
-    Converts:
-    - .phase_working/_session.yaml → .phase_working/{SESSION_ID}/_session.yaml
-    - .phase_working/phase_data/ → .phase_working/{SESSION_ID}/data/
-
-    Creates:
-    - .phase_working/_session_meta.yaml
-
-    Args:
-        project_root: Project root directory
-
-    Returns:
-        Dict with migration result
-    """
-    if not _detect_legacy_session(project_root):
-        return {
-            "status": "error",
-            "action": "migrate_legacy_session",
-            "message": "No legacy session structure detected.",
-        }
-
-    phase_working = get_phase_working_dir(project_root)
-    legacy_session_file = phase_working / "_session.yaml"
-    legacy_data_dir = phase_working / "phase_data"
-
-    # Load legacy session data
-    try:
-        with open(legacy_session_file, "r", encoding="utf-8") as f:
-            legacy_data = yaml.safe_load(f)
-    except (yaml.YAMLError, IOError) as e:
-        return {
-            "status": "error",
-            "action": "migrate_legacy_session",
-            "message": f"Failed to read legacy session: {e}",
-        }
-
-    if not legacy_data:
-        return {
-            "status": "error",
-            "action": "migrate_legacy_session",
-            "message": "Legacy session file is empty.",
-        }
-
-    # Generate session ID based on legacy data
-    project_name = legacy_data.get("project_name", "UNKNOWN")
-    legacy_session_id = legacy_data.get("session_id", "")
-
-    # Try to parse timestamp from legacy session_id (format: YYYYMMDD-HHMMSS)
-    if legacy_session_id and re.match(r'\d{8}-\d{6}', legacy_session_id):
-        # Convert old format to new format
-        timestamp = legacy_session_id.replace("-", "_")
-        new_session_id = f"{project_name.upper()}-{timestamp}"
-    else:
-        # Use legacy start time or current time
-        started_at = legacy_data.get("started_at", "")
-        if started_at:
-            try:
-                dt = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
-                timestamp = dt.strftime("%Y%m%d_%H%M%S")
-            except ValueError:
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        else:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        new_session_id = f"{project_name.upper()}-{timestamp}"
-
-    # Create new session directory
-    new_session_dir = phase_working / new_session_id
-    new_data_dir = new_session_dir / "data"
-
-    new_session_dir.mkdir(parents=True, exist_ok=True)
-    new_data_dir.mkdir(parents=True, exist_ok=True)
-
-    # Copy phase data files
-    migrated_files = []
-    if legacy_data_dir.exists():
-        import shutil
-        for file_path in legacy_data_dir.glob("*.yaml"):
-            dest = new_data_dir / file_path.name
-            shutil.copy2(file_path, dest)
-            migrated_files.append(file_path.name)
-
-    # Update legacy session data and save to new location
-    legacy_data["session_id"] = new_session_id
-    legacy_data["migrated_from"] = "legacy"
-    legacy_data["migrated_at"] = datetime.now().isoformat()
-
-    new_session_file = new_session_dir / "_session.yaml"
-    with open(new_session_file, "w", encoding="utf-8") as f:
-        yaml.dump(legacy_data, f, allow_unicode=True, default_flow_style=False)
-
-    # Create _session_meta.yaml
-    phases_completed = legacy_data.get("phases_completed", [])
-    current_phase = legacy_data.get("current_phase", 1)
-
-    _update_session_meta(
-        project_root,
-        new_session_id,
-        project_name,
-        "create",
-        current_phase=current_phase,
-        phases_completed=phases_completed
-    )
-
-    # Archive legacy files (rename, don't delete)
-    legacy_session_file.rename(phase_working / "_session.yaml.legacy")
-    if legacy_data_dir.exists():
-        legacy_data_dir.rename(phase_working / "phase_data.legacy")
-
-    return {
-        "status": "success",
-        "action": "migrate_legacy_session",
-        "old_session_id": legacy_session_id,
-        "new_session_id": new_session_id,
-        "session_dir": str(new_session_dir),
-        "data_dir": str(new_data_dir),
-        "files_migrated": migrated_files,
-        "project_name": project_name,
-        "phases_completed": phases_completed,
-        "current_phase": current_phase,
-        "message": f"Successfully migrated legacy session to {new_session_id}",
-    }
-
-
-def list_sessions(project_root: str) -> Dict:
-    """
-    List all sessions for a project.
-
-    Args:
-        project_root: Project root directory
-
-    Returns:
-        Dict with list of all sessions and their status
-    """
-    result = {
-        "sessions": [],
-        "current_session": None,
-        "total": 0,
-        "completed": 0,
-        "in_progress": 0,
-        "aborted": 0,
-        "legacy_detected": False,
-    }
-
-    # Check for legacy
-    if _detect_legacy_session(project_root):
-        result["legacy_detected"] = True
-
-    # Load session meta
-    meta = _load_session_meta(project_root)
-    if not meta:
-        if result["legacy_detected"]:
-            result["message"] = "Only legacy session found. Use --migrate-session to upgrade."
-        else:
-            result["message"] = "No sessions found."
-        return result
-
-    result["current_session"] = meta.get("current_session")
-    result["last_completed"] = meta.get("last_completed")
-
-    for session in meta.get("sessions", []):
-        session_info = {
-            "session_id": session.get("session_id"),
-            "status": session.get("status"),
-            "phases_completed": session.get("phases_completed", []),
-            "started_at": session.get("started_at"),
-            "ended_at": session.get("ended_at"),
-        }
-
-        # Load additional session details if available
-        session_dir = get_phase_working_dir(project_root) / session.get("session_id", "")
-        session_file = session_dir / "_session.yaml"
-        if session_file.exists():
-            try:
-                with open(session_file, "r", encoding="utf-8") as f:
-                    session_data = yaml.safe_load(f)
-                if session_data:
-                    session_info["project_name"] = session_data.get("project_name")
-                    session_info["current_phase"] = session_data.get("current_phase")
-            except (yaml.YAMLError, IOError) as e:
-                print(f"Warning: {e}", file=sys.stderr)
-
-        result["sessions"].append(session_info)
-
-        # Count by status
-        status = session.get("status", "")
-        if status == "completed":
-            result["completed"] += 1
-        elif status == "in_progress":
-            result["in_progress"] += 1
-        elif status == "aborted":
-            result["aborted"] += 1
-
-    result["total"] = len(result["sessions"])
-
-    return result
-
-
-def init_session(project_name: str, project_path: str, force: bool = False) -> Dict:
-    """
-    Initialize or update session metadata.
-
-    Checks for incomplete sessions first. If found, returns a warning
-    unless force=True is specified.
-
-    Creates new multi-version session structure:
-    - .phase_working/_session_meta.yaml
-    - .phase_working/{SESSION_ID}/_session.yaml
-    - .phase_working/{SESSION_ID}/data/
-
-    Args:
-        project_name: Project name
-        project_path: Project path
-        force: If True, create new session even if incomplete sessions exist
-
-    Returns:
-        Dict with session initialization result
-    """
-    # Check for incomplete sessions
-    check_result = check_session(project_path)
-
-    # Check for legacy session - suggest migration
-    if check_result["legacy_detected"]:
-        if not force:
-            return {
-                "status": "warning",
-                "action": "init_session",
-                "message": "Legacy session detected. Use --migrate-session to upgrade, or --force to create a new session.",
-                "legacy_info": check_result["incomplete_sessions"][0] if check_result["incomplete_sessions"] else None,
-                "hint": "Run with --force to ignore and create new session, or --migrate-session to upgrade legacy session.",
-            }
-
-    # Check for incomplete multi-version sessions
-    if check_result["has_incomplete"] and not check_result["legacy_detected"] and not force:
-        return {
-            "status": "warning",
-            "action": "init_session",
-            "message": f"Found {len(check_result['incomplete_sessions'])} incomplete session(s). Use --resume to continue or --force to start new.",
-            "incomplete_sessions": [
-                {
-                    "session_id": s["session_id"],
-                    "current_phase": s.get("current_phase", 1),
-                    "phases_completed": s.get("phases_completed", []),
-                }
-                for s in check_result["incomplete_sessions"]
-            ],
-            "hint": "Run with --resume to continue incomplete session, or --force to start new session.",
-        }
-
-    # Create new session
-    result = create_session(project_name, project_path)
-    result["action"] = "init_session"  # Override action name for compatibility
-
-    return result
-
-
-def load_session(project_root: str, session_id: Optional[str] = None) -> Optional[Dict]:
-    """
-    Load existing session metadata.
-
-    If session_id is provided, loads that specific session.
-    Otherwise, loads the current active session.
-    Falls back to legacy session if no multi-version session exists.
-
-    Args:
-        project_root: Project root directory
-        session_id: Optional specific session ID to load
-
-    Returns:
-        Session data dict, or None if not found
-    """
-    phase_working = get_phase_working_dir(project_root)
-
-    # If session_id provided, load that session
-    if session_id:
-        if not _validate_session_id(session_id):
-            return None
-        session_file = phase_working / session_id / "_session.yaml"
-        if session_file.exists():
-            try:
-                with open(session_file, "r", encoding="utf-8") as f:
-                    return yaml.safe_load(f)
-            except (yaml.YAMLError, IOError) as e:
-                print(f"Warning: {e}", file=sys.stderr)
-                return None
-        return None
-
-    # Try to get current active session
-    current_session_dir = get_current_session_dir(project_root)
-    if current_session_dir:
-        session_file = current_session_dir / "_session.yaml"
-        if session_file.exists():
-            try:
-                with open(session_file, "r", encoding="utf-8") as f:
-                    return yaml.safe_load(f)
-            except (yaml.YAMLError, IOError) as e:
-                print(f"Warning: {e}", file=sys.stderr)
-
-    # Fallback to legacy session file
-    legacy_session_file = phase_working / "_session.yaml"
-    if legacy_session_file.exists():
-        try:
-            with open(legacy_session_file, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f)
-                if data:
-                    data["_legacy"] = True  # Mark as legacy session
-                return data
-        except (yaml.YAMLError, IOError) as e:
-            print(f"Warning: {e}", file=sys.stderr)
-
-    return None
-
-
-def update_session(project_root: str, updates: Dict, session_id: Optional[str] = None) -> Dict:
-    """
-    Update session metadata.
-
-    NOTE (L3): This function writes to _session.yaml AND _session_meta.yaml (dual-write).
-    This is intentional: _session.yaml is the per-session source of truth; _session_meta.yaml
-    is the global index for session discovery. Both must stay in sync. A future improvement
-    could use a transaction wrapper, but for single-user CLI usage the sequential write is safe.
-
-    NOTE (L4): No file locking is used. This is acceptable because the tool is designed for
-    single-user CLI usage where concurrent writes don't occur.
-
-    NOTE (L5): No state transition validation is performed. The FSM enforcement is handled
-    at the phase_end_protocol level (M9 fix), not at the generic update_session level.
-
-    Args:
-        project_root: Project root directory
-        updates: Dict of fields to update
-        session_id: Optional specific session ID to update (defaults to current)
-
-    Returns:
-        Dict with update result
-    """
-    phase_working = get_phase_working_dir(project_root)
-
-    # Determine which session to update
-    if session_id:
-        session_file = phase_working / session_id / "_session.yaml"
-    else:
-        current_session_dir = get_current_session_dir(project_root)
-        if current_session_dir:
-            session_file = current_session_dir / "_session.yaml"
-            session_id = current_session_dir.name
-        else:
-            # Fallback to legacy
-            session_file = phase_working / "_session.yaml"
-
-    if not session_file.exists():
-        return {"error": "Session not initialized. Run --init first."}
-
-    try:
-        with open(session_file, "r", encoding="utf-8") as f:
-            session_data = yaml.safe_load(f)
-    except (yaml.YAMLError, IOError) as e:
-        return {"error": f"Failed to read session file: {e}"}
-
-    # Apply updates
-    session_data.update(updates)
-    session_data["last_updated"] = datetime.now().isoformat()
-
-    with open(session_file, "w", encoding="utf-8") as f:
-        yaml.dump(session_data, f, allow_unicode=True, default_flow_style=False)
-
-    # Update session meta if this is a multi-version session
-    if session_id and not session_file.parent.name.startswith("."):
-        project_name = session_data.get("project_name", "")
-        phases_completed = session_data.get("phases_completed", [])
-        current_phase = session_data.get("current_phase")
-        _update_session_meta(
-            project_root,
-            session_id,
-            project_name,
-            "update",
-            current_phase=current_phase,
-            phases_completed=phases_completed
-        )
-
-    return {"status": "success", "updated_fields": list(updates.keys())}
-
 
 # ============================================================================
 # YAML Block Extraction (Option C - Primary Approach)
@@ -1331,11 +447,11 @@ def extract_yaml_blocks(markdown_content: str) -> Dict[str, Any]:
         yaml_content = match.group(2).strip()
 
         try:
-            parsed = yaml.safe_load(yaml_content)
+            parsed = _safe_load_yaml_unique(yaml_content)
             if block_name in blocks:
                 print(f"Warning: Duplicate YAML block '{block_name}' — later definition wins", file=sys.stderr)
             blocks[block_name] = parsed
-        except yaml.YAMLError as e:
+        except (ValueError, yaml.YAMLError) as e:
             errors.append({
                 "block": block_name,
                 "error": str(e),
@@ -1370,17 +486,24 @@ def extract_from_markdown(
     Returns:
         Extraction result with status and stored data info
     """
-    # Resolve file path
+    # Resolve file path (accept project-root-relative paths cleanly before falling back to Risk_Assessment_Report/)
     md_path = Path(markdown_file)
     if not md_path.is_absolute():
-        md_path = Path(project_root) / "Risk_Assessment_Report" / markdown_file
+        root_rel = Path(project_root) / markdown_file
+        report_rel = Path(project_root) / "Risk_Assessment_Report" / markdown_file
+        md_path = root_rel if root_rel.exists() else report_rel
 
+    if md_path.is_symlink():
+        return {"status": "error", "phase": phase, "error": f"Symlink markdown file rejected: {md_path}"}
     if not md_path.exists():
         return {"error": f"File not found: {md_path}"}
 
-    # Read and extract
-    with open(md_path, "r", encoding="utf-8") as f:
-        content = f.read()
+    # Read raw bytes via checked descriptor so source_sha256 matches raw on-disk bytes regardless of CRLF/LF
+    try:
+        raw_md_bytes = _safe_read_bytes(md_path, max_bytes=MAX_YAML_BYTES)
+        content = raw_md_bytes.decode("utf-8")
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return {"status": "error", "phase": phase, "error": f"Unsafe or unreadable markdown file {md_path}: {exc}"}
 
     extraction = extract_yaml_blocks(content)
 
@@ -1400,6 +523,11 @@ def extract_from_markdown(
             "hint": "Ensure blocks use ```yaml:{block_name} format",
         }
 
+    explicit_session = session_id is not None
+
+    # H02: Validate working root before writing extracted artifacts
+    _safe_working_root(project_root)
+
     # Determine session ID if not provided
     if not session_id:
         current_session_dir = get_current_session_dir(project_root)
@@ -1410,21 +538,38 @@ def extract_from_markdown(
     dirs = ensure_directories(project_root, session_id)
     phase_file = dirs["phase_data"] / f"phase{phase}.yaml"
 
+    # H06: Snapshot any pre-existing canonical YAML digest so extract_from_markdown and load_phase_data agree deterministically
+    canonical_name = PHASE_FILE_NAMES.get(phase, f"phase{phase}.yaml")
+    canonical_candidate = dirs["phase_data"] / canonical_name
+    if not canonical_candidate.exists() and phase == 2:
+        agg_cand = dirs["phase_data"] / "P2_final_aggregated.yaml"
+        if agg_cand.exists():
+            canonical_candidate = agg_cand
+    canonical_sha256_at_extract = None
+    if canonical_candidate.exists() and not canonical_candidate.is_symlink():
+        canonical_sha256_at_extract = hashlib.sha256(_safe_read_bytes(canonical_candidate)).hexdigest()
+    _LAST_EXTRACTED_CANONICAL_DIGEST[(str(dirs["phase_data"].resolve()), phase)] = canonical_sha256_at_extract
+
     phase_data = {
+        "schema_version": SCHEMA_VERSION,
         "phase": phase,
         "extracted_at": datetime.now().isoformat(),
         "source_file": str(md_path),
+        "source_sha256": hashlib.sha256(raw_md_bytes).hexdigest(),
         "blocks": extraction["blocks"],
     }
 
     if session_id:
         phase_data["session_id"] = session_id
 
-    with open(phase_file, "w", encoding="utf-8") as f:
-        yaml.dump(phase_data, f, allow_unicode=True, default_flow_style=False)
+    with _file_lock(phase_file):
+        _atomic_dump_yaml(phase_file, phase_data)
 
     # Update session extraction status
     session = load_session(project_root, session_id)
+    if explicit_session and not session:
+        return {"status": "error", "phase": phase, "error": f"Session not found: {session_id}"}
+
     if session:
         entity_count = _count_entities(extraction["blocks"])
 
@@ -1432,36 +577,98 @@ def extract_from_markdown(
         if "extraction_status" not in session:
             session["extraction_status"] = {}
 
-        session["extraction_status"][f"phase{phase}"] = {
+        prev_p_ext = session["extraction_status"].get(f"phase{phase}")
+        prev_accepted = prev_p_ext.get("accepted_payload_sha256") if isinstance(prev_p_ext, dict) else None
+        prev_end_done = prev_p_ext.get("phase_end_completed") if isinstance(prev_p_ext, dict) else None
+        new_p_ext = {
             "extracted": True,
             "entities": entity_count,
             "blocks": extraction["block_names"],
+            "active_source": "extracted",
+            "canonical_sha256_at_extract": canonical_sha256_at_extract,
         }
+        if prev_accepted is not None:
+            new_p_ext["accepted_payload_sha256"] = prev_accepted
+        if prev_end_done is not None:
+            new_p_ext["phase_end_completed"] = prev_end_done
+        session["extraction_status"][f"phase{phase}"] = new_p_ext
+
+        # Persist source selection BEFORE validate_phase so normal load_phase_data matches --extract deterministically
+        src_upd = update_session(project_root, {"extraction_status": session["extraction_status"]}, session_id)
+        if src_upd.get("status") != "success":
+            return {"status": "error", "phase": phase, "error": src_upd.get("error", "Session update failed")}
 
         # Mark phase complete in session state (M9 fix: gated by mark_complete param)
         # When called from phase_end_protocol, mark_complete=False — completion
         # is deferred until after validation passes.
         if mark_complete:
-            if "phases_completed" not in session:
-                session["phases_completed"] = []
+            required_phases = sorted(set(range(1, phase)) | set(PHASE_DEPENDENCIES.get(phase, {}).get("requires", [])))
+            completed_set = set(session.get("phases_completed", []))
+            missing_prereqs = [p for p in required_phases if p not in completed_set]
 
-            if phase not in session["phases_completed"]:
-                session["phases_completed"].append(phase)
-                session["phases_completed"].sort()
+            validation_result = validate_phase(phase, project_root, session_id=session_id)
 
-            session["current_phase"] = max(session.get("current_phase", 1), phase + 1)
-            update_session(project_root, session, session_id)
+            if missing_prereqs:
+                return {
+                    "status": "error",
+                    "phase": phase,
+                    "error": f"Prerequisite phase(s) not completed: {missing_prereqs}",
+                    "stored_to": str(phase_file),
+                    "session_id": session_id,
+                }
 
-            # Also update session meta
-            if session_id:
-                _update_session_meta(
-                    project_root,
-                    session_id,
-                    session.get("project_name", ""),
-                    "update",
-                    current_phase=session["current_phase"],
-                    phases_completed=session["phases_completed"]
+            if validation_result.get("status") == "passed":
+                if "phases_completed" not in session:
+                    session["phases_completed"] = []
+
+                if phase not in session["phases_completed"]:
+                    session["phases_completed"].append(phase)
+                    session["phases_completed"].sort()
+
+                # Do NOT overwrite accepted_payload_sha256 here so --phase-end detects replay changes;
+                # only phase_end_protocol establishes accepted_payload_sha256.
+                new_extract_sha = _compute_canonical_payload_sha256(phase_data)
+                downstream_completed = [p for p in session.get("phases_completed", []) if int(p) > phase]
+                changed_vs_accepted = bool(
+                    downstream_completed and (prev_accepted is None or new_extract_sha != prev_accepted)
                 )
+                if changed_vs_accepted:
+                    session["phases_completed"] = [p for p in session["phases_completed"] if int(p) <= phase]
+                    for q in range(phase + 1, 9):
+                        q_ext = session["extraction_status"].get(f"phase{q}")
+                        if isinstance(q_ext, dict):
+                            session["extraction_status"][f"phase{q}"] = dict(q_ext, phase_end_completed=False)
+                    session["current_phase"] = phase + 1 if phase < 8 else 8
+                    if session.get("status") in ("completed", "p8_completed_p8r_pending"):
+                        session["status"] = "in_progress"
+                        session["ended_at"] = None
+                else:
+                    session["current_phase"] = max(session.get("current_phase", 1), phase + 1 if phase < 8 else 8)
+                upd = update_session(project_root, session, session_id)
+                if upd.get("status") != "success":
+                    return {"status": "error", "phase": phase, "error": upd.get("error", "Session update failed")}
+                if changed_vs_accepted and phase < 8:
+                    _reopen_session_queue_if_managed(
+                        project_root, session_id, phase + 1, include_p8r=True, command="--reopen"
+                    )
+            else:
+                # H04: Cascade revocation to phase and all downstream completed phases
+                session["phases_completed"] = [p for p in session.get("phases_completed", []) if p < phase]
+                existing_cur = int(session.get("current_phase", phase) or phase)
+                session["current_phase"] = min(existing_cur, phase)
+                if session.get("status") in ("completed", "p8_completed_p8r_pending"):
+                    session["status"] = "in_progress"
+                upd = update_session(project_root, session, session_id)
+                if upd.get("status") != "success":
+                    return {"status": "error", "phase": phase, "error": upd.get("error", "Session update failed")}
+                return {
+                    "status": validation_result.get("status", "blocking"),
+                    "phase": phase,
+                    "blocks_extracted": extraction["count"],
+                    "validation": validation_result,
+                    "stored_to": str(phase_file),
+                    "session_id": session_id,
+                }
 
     return {
         "status": "success",
@@ -1547,25 +754,26 @@ def store_json(
     dirs = ensure_directories(project_root, session_id)
     phase_file = dirs["phase_data"] / f"phase{phase}.yaml"
 
-    # Load existing or create new
-    if phase_file.exists():
-        with open(phase_file, "r", encoding="utf-8") as f:
-            phase_data = yaml.safe_load(f) or {}
-    else:
-        phase_data = {
-            "phase": phase,
-            "extracted_at": datetime.now().isoformat(),
-            "source_file": str(json_path),
-            "blocks": {},
-        }
+    with _file_lock(phase_file):
+        # Load existing or create new (bounded & symlink-safe)
+        if phase_file.exists():
+            phase_data = _safe_load_yaml_unique(phase_file) or {}
+        else:
+            phase_data = {
+                "phase": phase,
+                "extracted_at": datetime.now().isoformat(),
+                "source_file": str(json_path),
+                "blocks": {},
+            }
 
-    phase_data["blocks"][block_name] = data
-    phase_data["last_updated"] = datetime.now().isoformat()
-    if session_id:
-        phase_data["session_id"] = session_id
+        if not isinstance(phase_data.get("blocks"), dict):
+            phase_data["blocks"] = {}
+        phase_data["blocks"][block_name] = data
+        phase_data["last_updated"] = datetime.now().isoformat()
+        if session_id:
+            phase_data["session_id"] = session_id
 
-    with open(phase_file, "w", encoding="utf-8") as f:
-        yaml.dump(phase_data, f, allow_unicode=True, default_flow_style=False)
+        _atomic_dump_yaml(phase_file, phase_data)
 
     return {
         "status": "success",
@@ -1582,8 +790,90 @@ def store_json(
 # Query Functions
 # ============================================================================
 
-# F9: Module-level cache for load_phase_data (keyed by resolved file path)
-_PHASE_DATA_CACHE: Dict[str, Optional[Dict]] = {}
+# Canonical per-phase Dual-Output YAML file names
+PHASE_FILE_NAMES = {
+    1: "P1_project_context.yaml",
+    2: "P2_dfd_elements.yaml",
+    3: "P3_boundary_context.yaml",
+    4: "P4_security_gaps.yaml",
+    5: "P5_threat_inventory.yaml",
+    6: "P6_validated_risks.yaml",
+    7: "P7_mitigation_plan.yaml",
+    8: "P8_report_manifest.yaml",
+}
+
+def _resolve_phase_data_path(
+    phase: int,
+    project_root: str,
+    session_id: Optional[str] = None,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Resolve the active YAML path for a phase and its source kind ('canonical', 'extracted', or 'legacy')."""
+    data_dir = get_phase_data_dir(project_root, session_id)
+
+    phase_filename = PHASE_FILE_NAMES.get(phase, f"phase{phase}.yaml")
+    canonical_file = data_dir / phase_filename
+    if not canonical_file.exists() and phase == 2:
+        agg_file = data_dir / "P2_final_aggregated.yaml"
+        if agg_file.exists():
+            canonical_file = agg_file
+    extracted_file = data_dir / f"phase{phase}.yaml"
+
+    sess = load_session(project_root, session_id)
+    ext_meta = (sess or {}).get("extraction_status", {}).get(f"phase{phase}", {})
+
+    # H04/H06: Committed Option-C invalidation governs resolution even if cleanup of stale extracted YAML was interrupted
+    if isinstance(ext_meta, dict) and ext_meta.get("active_source") == "invalidated":
+        if canonical_file.exists():
+            if canonical_file.is_symlink():
+                return None, None
+            try:
+                curr_can_digest = hashlib.sha256(_safe_read_bytes(canonical_file)).hexdigest()
+            except (OSError, ValueError):
+                return None, None
+            if curr_can_digest != ext_meta.get("retired_canonical_sha256"):
+                return canonical_file, "canonical"
+        return None, None
+
+    if canonical_file.exists() and extracted_file.exists():
+        if canonical_file.is_symlink() or extracted_file.is_symlink():
+            print("Warning: Symlink phase file rejected during precedence check", file=sys.stderr)
+            return None, None
+        # H06: Deterministic source selection using persisted extraction state / canonical digest rather than timestamps alone
+        recorded_digest = "__UNSET__"
+        if isinstance(ext_meta, dict) and ext_meta.get("active_source") == "extracted":
+            recorded_digest = ext_meta.get("canonical_sha256_at_extract")
+        elif isinstance(ext_meta, dict) and ext_meta.get("active_source") == "canonical":
+            recorded_digest = "__CANONICAL__"
+        else:
+            mem_key = (str(data_dir.resolve()), phase)
+            if mem_key in _LAST_EXTRACTED_CANONICAL_DIGEST:
+                recorded_digest = _LAST_EXTRACTED_CANONICAL_DIGEST[mem_key]
+
+        try:
+            curr_can_digest = hashlib.sha256(_safe_read_bytes(canonical_file)).hexdigest()
+        except (OSError, ValueError):
+            return None, None
+        if recorded_digest == "__CANONICAL__":
+            return canonical_file, "canonical"
+        if recorded_digest != "__UNSET__":
+            if curr_can_digest == recorded_digest:
+                return extracted_file, "extracted"
+            return canonical_file, "canonical"
+        if extracted_file.stat().st_mtime_ns > canonical_file.stat().st_mtime_ns:
+            return extracted_file, "extracted"
+        return canonical_file, "canonical"
+    if canonical_file.exists():
+        if canonical_file.is_symlink():
+            return None, None
+        return canonical_file, "canonical"
+    if extracted_file.exists():
+        return extracted_file, "extracted"
+    if not session_id:
+        legacy_file = get_phase_working_dir(project_root) / "phase_data" / f"phase{phase}.yaml"
+        if legacy_file.exists():
+            return legacy_file, "legacy"
+    return None, None
+
 
 def load_phase_data(
     phase: int,
@@ -1601,53 +891,33 @@ def load_phase_data(
     Returns:
         Phase data dict, or None if not found
     """
-    # P3-FIX-01: Use correct file names per phase (from SKILL.md)
-    PHASE_FILE_NAMES = {
-        1: "P1_project_context.yaml",
-        2: "P2_dfd_elements.yaml",  # Or P2_final_aggregated.yaml
-        3: "P3_boundary_context.yaml",
-        4: "P4_security_gaps.yaml",
-        5: "P5_threat_inventory.yaml",
-        6: "P6_validated_risks.yaml",
-        7: "P7_mitigation_plan.yaml",
-        8: "P8_report_manifest.yaml",
-    }
-
     # Get appropriate data directory
-    data_dir = get_phase_data_dir(project_root, session_id)
+    override = _VALIDATION_DATA_OVERRIDE.get((str(Path(project_root).resolve()), session_id, phase))
+    if override is not None:
+        return override
 
-    # Try phase-specific file first
-    phase_filename = PHASE_FILE_NAMES.get(phase, f"phase{phase}.yaml")
-    phase_file = data_dir / phase_filename
+    phase_file, _source_kind = _resolve_phase_data_path(phase, project_root, session_id=session_id)
+    if phase_file is None:
+        return None
 
-    if not phase_file.exists():
-        # Try legacy phase{N}.yaml format
-        legacy_phase_file = data_dir / f"phase{phase}.yaml"
-        if legacy_phase_file.exists():
-            phase_file = legacy_phase_file
-        else:
-            # If no session-specific file found and no session_id specified,
-            # try legacy location as fallback
-            if not session_id:
-                legacy_file = get_phase_working_dir(project_root) / "phase_data" / f"phase{phase}.yaml"
-                if legacy_file.exists():
-                    phase_file = legacy_file
-                else:
-                    return None
-            else:
-                return None
+    if phase_file.is_symlink():
+        print(f"Warning: Symlink phase file rejected: {phase_file}", file=sys.stderr)
+        return None
 
-    # F9: Cache lookup by resolved file path
-    cache_key = str(phase_file.resolve())
-    if cache_key in _PHASE_DATA_CACHE:
-        return _PHASE_DATA_CACHE[cache_key]
-
+    # F9: Cache lookup keyed by resolved path + SHA-256 content digest (immune to equal-size mtime-preserving edits)
     try:
-        with open(phase_file, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-            _PHASE_DATA_CACHE[cache_key] = data
-            return data
-    except (yaml.YAMLError, IOError) as e:
+        raw_bytes = _safe_read_bytes(phase_file, max_bytes=MAX_YAML_BYTES)
+        resolved = str(phase_file.resolve())
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        cache_key = f"{resolved}:{digest}"
+        if cache_key in _PHASE_DATA_CACHE:
+            return _PHASE_DATA_CACHE[cache_key]
+        raw_text = raw_bytes.decode("utf-8")
+        data = _safe_load_yaml_unique(raw_text)
+        _evict_phase_cache(phase_file)
+        _PHASE_DATA_CACHE[cache_key] = data
+        return data
+    except (ValueError, UnicodeDecodeError, yaml.YAMLError, IOError, OSError) as e:
         print(f"Warning: {e}", file=sys.stderr)
         return None
 
@@ -1658,7 +928,8 @@ def query_phase(
     query_type: Optional[str] = None,
     element_id: Optional[str] = None,
     block_name: Optional[str] = None,
-    summary: bool = False
+    summary: bool = False,
+    session_id: Optional[str] = None
 ) -> Dict:
     """
     Query phase data.
@@ -1670,11 +941,12 @@ def query_phase(
         element_id: Specific element to query
         block_name: Specific block to query
         summary: Return summary instead of full data
+        session_id: Optional session ID
 
     Returns:
         Query result
     """
-    phase_data = load_phase_data(phase, project_root)
+    phase_data = load_phase_data(phase, project_root, session_id=session_id)
 
     if not phase_data:
         return {
@@ -1682,7 +954,7 @@ def query_phase(
             "hint": f"Run --extract on P{phase}-*.md first",
         }
 
-    blocks = phase_data.get("blocks", {})
+    blocks = _unwrap_blocks(phase_data)
 
     # Summary mode: return overview
     if summary:
@@ -1794,14 +1066,34 @@ def _search_in_data(data: Any, element_id: str, path: str = "") -> Optional[Any]
     return None
 
 
+def _extract_threat_element_id(threat_id: str) -> str:
+    """Reconstruct element ID from T-{STRIDE}-{ELEMENT_ID}-{SEQ} threat IDs."""
+    if not isinstance(threat_id, str) or not threat_id.startswith("T-"):
+        return ""
+    parts = threat_id.split("-")
+    if len(parts) >= 5:
+        return "-".join(parts[2:-1])
+    if len(parts) == 4:
+        return parts[2]
+    return ""
+
+
+def _element_matches(candidate: str, element_id: str) -> bool:
+    """Exact element ID comparison tolerating hyphenated vs compact forms (e.g. P-001 vs P001)."""
+    if not candidate or not element_id:
+        return False
+    return candidate == element_id or candidate.replace("-", "") == element_id.replace("-", "")
+
+
 def query_threats_for_element(
     element_id: str,
-    project_root: str
+    project_root: str,
+    session_id: Optional[str] = None
 ) -> Dict:
     """Query all threats associated with a specific element."""
     # Load phase 5 (threats) and phase 6 (validated risks)
-    p5_data = load_phase_data(5, project_root)
-    p6_data = load_phase_data(6, project_root)
+    p5_data = load_phase_data(5, project_root, session_id=session_id)
+    p6_data = load_phase_data(6, project_root, session_id=session_id)
 
     results = {
         "element_id": element_id,
@@ -1810,7 +1102,7 @@ def query_threats_for_element(
     }
 
     if p5_data:
-        threats = p5_data.get("blocks", {}).get("threat_inventory", {})
+        threats = _unwrap_blocks(p5_data).get("threat_inventory", {})
         if isinstance(threats, dict) and "threats" in threats:
             threat_list = threats["threats"]
         elif isinstance(threats, list):
@@ -1820,15 +1112,24 @@ def query_threats_for_element(
 
         for threat in threat_list:
             if isinstance(threat, dict):
-                if (threat.get("element_id") == element_id or
-                    threat.get("target") == element_id or
-                    element_id in str(threat.get("affected_elements", []))):
+                tid = threat.get("id", "") or threat.get("threat_id", "")
+                tid_elem = _extract_threat_element_id(tid)
+                elem_refs = threat.get("element_refs") or []
+                affected = threat.get("affected_elements") or []
+                if (
+                    _element_matches(threat.get("element_id", ""), element_id)
+                    or _element_matches(threat.get("target_element", ""), element_id)
+                    or _element_matches(threat.get("target", ""), element_id)
+                    or _element_matches(tid_elem, element_id)
+                    or any(_element_matches(str(r), element_id) for r in elem_refs)
+                    or any(_element_matches(str(r), element_id) for r in affected)
+                ):
                     results["threats"].append(threat)
 
     if p6_data:
-        risks = p6_data.get("blocks", {}).get("validated_risks", {})
-        if isinstance(risks, dict) and "risks" in risks:
-            risk_list = risks["risks"]
+        risks = _unwrap_blocks(p6_data).get("validated_risks", {})
+        if isinstance(risks, dict) and ("risk_details" in risks or "risks" in risks):
+            risk_list = risks.get("risk_details") or risks.get("risks") or []
         elif isinstance(risks, list):
             risk_list = risks
         else:
@@ -1836,9 +1137,18 @@ def query_threats_for_element(
 
         for risk in risk_list:
             if isinstance(risk, dict):
-                if (risk.get("element_id") == element_id or
-                    risk.get("threat_id", "").endswith(element_id) or
-                    element_id in str(risk.get("affected_elements", []))):
+                threat_refs = risk.get("threat_refs") or risk.get("threat_ref") or []
+                if isinstance(threat_refs, str):
+                    threat_refs = [threat_refs]
+                elem_refs = risk.get("element_refs") or []
+                affected = risk.get("affected_elements") or []
+                if (
+                    _element_matches(risk.get("element_id", ""), element_id)
+                    or _element_matches(_extract_threat_element_id(risk.get("threat_id", "")), element_id)
+                    or any(_element_matches(_extract_threat_element_id(str(ref)), element_id) for ref in threat_refs)
+                    or any(_element_matches(str(r), element_id) for r in elem_refs)
+                    or any(_element_matches(str(r), element_id) for r in affected)
+                ):
                     results["validated_risks"].append(risk)
 
     results["threat_count"] = len(results["threats"])
@@ -1851,7 +1161,7 @@ def query_threats_for_element(
 # Validation Functions
 # ============================================================================
 
-def validate_p1_checklist(project_root: str) -> Dict:
+def validate_p1_checklist(project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Validate Phase 1 discovery checklist completeness.
 
@@ -1861,7 +1171,7 @@ def validate_p1_checklist(project_root: str) -> Dict:
     - BLOCKING: schema_version must match SCHEMA_VERSION (P1-GAP-12)
     - WARNING: Sum of counts matches entry_point_inventory length
     """
-    phase_data = load_phase_data(1, project_root)
+    phase_data = load_phase_data(1, project_root, session_id=session_id)
 
     if not phase_data:
         return {
@@ -1871,7 +1181,7 @@ def validate_p1_checklist(project_root: str) -> Dict:
         }
 
     # P1-GAP-12: Validate schema_version
-    # Tolerates both bare "3.1.0" and date-suffixed "3.1.0 (20260313a)" formats
+    # Tolerates both bare "3.3.0" and date-suffixed "3.3.0 (20261130b)" formats
     schema_version = phase_data.get("schema_version", "")
     if not schema_version.startswith(SCHEMA_VERSION):
         return {
@@ -1933,6 +1243,27 @@ def validate_p1_checklist(project_root: str) -> Dict:
 
     blocking_issues = []
     warnings = []
+
+    if not tech_stack:
+        blocking_issues.append({
+            "type": "missing_tech_stack",
+            "issue": "Missing or empty project_context.tech_stack",
+            "severity": "BLOCKING",
+        })
+
+    if "module_inventory" not in blocks or not isinstance(blocks.get("module_inventory"), dict):
+        blocking_issues.append({
+            "type": "missing_module_inventory",
+            "issue": "Missing module_inventory block",
+            "severity": "BLOCKING",
+        })
+
+    if "entry_point_inventory" not in blocks or not isinstance(blocks.get("entry_point_inventory"), dict):
+        blocking_issues.append({
+            "type": "missing_entry_point_inventory",
+            "issue": "Missing entry_point_inventory block",
+            "severity": "BLOCKING",
+        })
 
     # Check each entry point type
     for ep_type in ENTRY_POINT_TYPES:
@@ -2096,7 +1427,7 @@ def validate_p1_checklist(project_root: str) -> Dict:
     }
 
 
-def validate_p2_l1_coverage(project_root: str) -> Dict:
+def validate_p2_l1_coverage(project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Validate Phase 2 L1 interface 100% coverage.
 
@@ -2105,7 +1436,7 @@ def validate_p2_l1_coverage(project_root: str) -> Dict:
     - BLOCKING: All entry_point_analysis.*.analyzed == true
     - WARNING: All entry_point_analysis.*.data_flow_traced == true
     """
-    phase_data = load_phase_data(2, project_root)
+    phase_data = load_phase_data(2, project_root, session_id=session_id)
 
     if not phase_data:
         return {
@@ -2114,45 +1445,146 @@ def validate_p2_l1_coverage(project_root: str) -> Dict:
             "message": "Phase 2 data not found. Run --extract first.",
         }
 
-    blocks = phase_data.get("blocks", phase_data)
+    blocks = _unwrap_blocks(phase_data)
     data_flows = blocks.get("data_flows", {})
+    dfd_elements = blocks.get("dfd_elements", {})
 
-    # Get L1 coverage info
-    l1_coverage = data_flows.get("l1_coverage", {})
+    # Get L1 coverage info (support data_flows.l1_coverage, dfd_elements.l1_coverage, or top-level l1_coverage)
+    l1_coverage = {}
+    if isinstance(data_flows, dict) and data_flows.get("l1_coverage"):
+        l1_coverage = data_flows.get("l1_coverage") or {}
+    elif isinstance(dfd_elements, dict) and dfd_elements.get("l1_coverage"):
+        l1_coverage = dfd_elements.get("l1_coverage") or {}
+    elif isinstance(blocks.get("l1_coverage"), dict):
+        l1_coverage = blocks.get("l1_coverage") or {}
 
-    if not l1_coverage:
+    if not l1_coverage or not isinstance(l1_coverage, dict):
         return {
-            "status": "warning",
+            "status": "blocking",
             "phase": 2,
             "validation": "l1_coverage",
-            "message": "No l1_coverage block found in data_flows",
-            "hint": "Ensure P2 report includes l1_coverage in data_flows block",
+            "passed": False,
+            "message": "No l1_coverage block found in data_flows or dfd_elements",
+            "hint": "Ensure P2 output includes l1_coverage in dfd_elements or data_flows block",
+            "action_required": "FIX",
         }
 
     blocking_issues = []
     warnings = []
 
-    # BLOCKING: 100% coverage
-    coverage_pct = l1_coverage.get("coverage_percentage", 0)
-    if coverage_pct < 100:
+    # Support legacy coverage_percentage schema AND shipped P2 multi-dimensional schemas
+    dim_thresholds = {
+        "interfaces": 100.0,
+        "entry_points": 100.0,
+        "modules": 100.0,
+        "data_flows": 100.0,
+        "call_chains": 95.0,
+        "data_stores": 100.0,
+    }
+    present_dims = [k for k in dim_thresholds if k in l1_coverage and l1_coverage.get(k) is not None]
+
+    if present_dims:
+        if not ("interfaces" in present_dims or "entry_points" in present_dims):
+            blocking_issues.append({"issue": "l1_coverage missing required dimension 'interfaces'/'entry_points'", "severity": "BLOCKING"})
+        if "data_flows" not in present_dims:
+            blocking_issues.append({"issue": "l1_coverage missing required dimension 'data_flows'", "severity": "BLOCKING"})
+        if not ("call_chains" in present_dims or "modules" in present_dims):
+            blocking_issues.append({"issue": "l1_coverage missing required dimension 'call_chains'/'modules'", "severity": "BLOCKING"})
+        if "data_stores" not in present_dims:
+            blocking_issues.append({"issue": "l1_coverage missing required dimension 'data_stores'", "severity": "BLOCKING"})
+        dim_ratios = []
+        for dim_name in present_dims:
+            val = l1_coverage[dim_name]
+            req = dim_thresholds[dim_name]
+            if isinstance(val, dict):
+                dim_status = str(val.get("status", "")).upper()
+                dim_cov = val.get("coverage")
+                dim_pct = val.get("coverage_percentage")
+                if isinstance(dim_pct, (int, float)):
+                    pct = float(dim_pct)
+                elif isinstance(dim_cov, (int, float)):
+                    pct = float(dim_cov) * 100.0 if dim_cov <= 1.0 else float(dim_cov)
+                elif dim_status in ("PASS", "COMPLETE", "100%"):
+                    pct = 100.0
+                else:
+                    pct = 0.0
+                if dim_status and dim_status not in ("PASS", "COMPLETE", "100%"):
+                    blocking_issues.append({
+                        "issue": f"L1 dimension '{dim_name}' status is {dim_status}",
+                        "dimension": dim_name,
+                        "severity": "BLOCKING",
+                    })
+                untraced_flows = val.get("untraced_flows")
+                if isinstance(untraced_flows, list) and untraced_flows:
+                    blocking_issues.append({
+                        "issue": f"L1 dimension '{dim_name}' has untraced flows: {untraced_flows[:5]}",
+                        "dimension": dim_name,
+                        "severity": "BLOCKING",
+                    })
+            elif isinstance(val, (int, float)):
+                pct = float(val) * 100.0 if 0 < float(val) <= 1.0 else float(val)
+            else:
+                pct = 0.0
+            dim_ratios.append(pct)
+            if pct < req:
+                blocking_issues.append({
+                    "issue": f"L1 dimension '{dim_name}' coverage {pct}% below required {req}%",
+                    "dimension": dim_name,
+                    "current": pct,
+                    "required": req,
+                    "severity": "BLOCKING",
+                })
+
+        overall_str = str(l1_coverage.get("overall_status", "")).upper()
+        if overall_str and overall_str not in ("PASS", "COMPLETE", "100%"):
+            blocking_issues.append({
+                "issue": f"L1 overall_status is {overall_str}",
+                "severity": "BLOCKING",
+            })
+        overall_block = l1_coverage.get("overall")
+        if isinstance(overall_block, dict):
+            verif = overall_block.get("dimensions_verified")
+            passed_cnt = overall_block.get("dimensions_passed")
+            if isinstance(verif, int) and isinstance(passed_cnt, int) and passed_cnt < verif:
+                blocking_issues.append({
+                    "issue": f"L1 overall passed only {passed_cnt}/{verif} dimensions",
+                    "severity": "BLOCKING",
+                })
+            rec = str(overall_block.get("recommendation", "")).upper()
+            if rec and rec not in ("PROCEED_TO_PHASE_3", "PASS", "PROCEED"):
+                blocking_issues.append({
+                    "issue": f"L1 overall recommendation is {rec}",
+                    "severity": "BLOCKING",
+                })
+        coverage_pct = round(min(dim_ratios) if dim_ratios else 0.0, 2)
+    elif "coverage_percentage" in l1_coverage:
+        coverage_pct = l1_coverage.get("coverage_percentage", 0)
+        if not isinstance(coverage_pct, (int, float)) or coverage_pct < 100:
+            blocking_issues.append({
+                "issue": "L1 coverage below 100%",
+                "current": coverage_pct,
+                "required": 100,
+                "severity": "BLOCKING",
+            })
+    else:
+        coverage_pct = 0
         blocking_issues.append({
-            "issue": "L1 coverage below 100%",
-            "current": coverage_pct,
-            "required": 100,
+            "issue": "l1_coverage missing coverage_percentage and dimension metrics",
             "severity": "BLOCKING",
         })
 
-    # Check individual entry point analysis
-    ep_analysis = l1_coverage.get("entry_point_analysis", {})
+    # Check individual entry point / interface analysis
+    ep_analysis = l1_coverage.get("entry_point_analysis") or l1_coverage.get("interface_analysis") or {}
     unanalyzed = []
     untraced = []
 
-    for ep_id, status in ep_analysis.items():
-        if isinstance(status, dict):
-            if not status.get("analyzed", False):
-                unanalyzed.append(ep_id)
-            if not status.get("data_flow_traced", False):
-                untraced.append(ep_id)
+    if isinstance(ep_analysis, dict):
+        for ep_id, status in ep_analysis.items():
+            if isinstance(status, dict):
+                if not status.get("analyzed", False):
+                    unanalyzed.append(ep_id)
+                if not status.get("data_flow_traced", False):
+                    untraced.append(ep_id)
 
     # BLOCKING: All must be analyzed
     if unanalyzed:
@@ -2202,18 +1634,18 @@ def validate_p2_l1_coverage(project_root: str) -> Dict:
     }
 
 
-def validate_p3_trust_boundaries(project_root: str) -> Dict:
+def validate_p3_trust_boundaries(project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Validate Phase 3 trust boundary completeness.
 
     Validation Gates (from P3-TRUST-BOUNDARY.md):
     - BLOCKING: trust_boundaries block present with at least 1 boundary
     - BLOCKING: All boundaries have valid TB-xxx IDs
-    - BLOCKING: Each boundary has type from [Network, Process, User, Data, Service]
+    - BLOCKING: Each boundary has type from [Network, Process, User, Data, Service, Model, Agent]
     - WARNING: cross_boundary_flows should reference defined boundaries
     - WARNING: interfaces should have valid IF-xxx IDs
     """
-    phase_data = load_phase_data(3, project_root)
+    phase_data = load_phase_data(3, project_root, session_id=session_id)
 
     if not phase_data:
         return {
@@ -2222,11 +1654,14 @@ def validate_p3_trust_boundaries(project_root: str) -> Dict:
             "message": "Phase 3 data not found. Run --extract first.",
         }
 
-    blocks = phase_data.get("blocks", phase_data)
-    boundaries = blocks.get("trust_boundaries", {})
-    interfaces = blocks.get("interfaces", {})
-    data_nodes = blocks.get("data_nodes", {})
-    cross_flows = blocks.get("cross_boundary_flows", {})
+    blocks = _unwrap_blocks(phase_data)
+    boundary_context = blocks.get("boundary_context", {})
+    if not isinstance(boundary_context, dict):
+        boundary_context = {}
+    boundaries = blocks.get("trust_boundaries") or boundary_context.get("trust_boundaries") or boundary_context.get("boundaries", {})
+    interfaces = blocks.get("interfaces") or boundary_context.get("interfaces", {})
+    data_nodes = blocks.get("data_nodes") or boundary_context.get("data_nodes", {})
+    cross_flows = blocks.get("cross_boundary_flows") or boundary_context.get("cross_boundary_flows", {})
 
     if not boundaries:
         return {
@@ -2252,7 +1687,7 @@ def validate_p3_trust_boundaries(project_root: str) -> Dict:
         }
 
     # Validate boundary IDs and types
-    valid_types = ["Network", "Process", "User", "Data", "Service"]
+    valid_types = ["Network", "Process", "User", "Data", "Service", "Model", "Agent"]
     boundary_ids = []
 
     for boundary in boundary_list:
@@ -2299,7 +1734,7 @@ def validate_p3_trust_boundaries(project_root: str) -> Dict:
     flow_list = cross_flows if isinstance(cross_flows, list) else cross_flows.get("flows", [])
     for flow in flow_list:
         if isinstance(flow, dict):
-            for field in ("source_boundary", "target_boundary"):
+            for field in ("source_boundary", "target_boundary", "source_zone", "dest_zone"):
                 ref = flow.get(field, "")
                 if ref and ref not in boundary_ids:
                     warnings.append({
@@ -2357,7 +1792,41 @@ def validate_p3_trust_boundaries(project_root: str) -> Dict:
     }
 
 
-def validate_p4_security_design(project_root: str) -> Dict:
+_P4_NA_VALUES = {
+    "N/A", "NA", "NOT APPLICABLE", "NON APPLICABLE", "NOT TRIGGERED", "UNTRIGGERED",
+}
+_P4_ASSESSED_VALUES = {
+    "YES", "NO", "PARTIAL", "PASS", "PASSED", "FAIL", "FAILED",
+    "GAP", "GAPS", "GAPS FOUND", "COMPLIANT", "NON COMPLIANT", "NONCOMPLIANT",
+    "ADEQUATE", "INADEQUATE", "SECURE", "VULNERABLE", "IMPLEMENTED",
+    "MISSING", "MITIGATED", "TRUE", "FALSE", "LOW", "MEDIUM", "HIGH", "CRITICAL",
+}
+
+
+def _p4_entry_assessment_state(entry: Any) -> str:
+    """Classify a P4 security domain entry as 'na', 'assessed', or 'unassessed'."""
+    if not isinstance(entry, dict) or not entry:
+        return "unassessed"
+    rating_val = entry.get("assessment_result")
+    if rating_val in (None, ""):
+        rating_val = entry.get("rating")
+    if rating_val in (None, ""):
+        rating_val = entry.get("status")
+    # YAML 1.1 safe_load decodes unquoted `No`/`no` as bool False; preserve False -> "FALSE" (assessed)
+    raw_up = ("" if rating_val is None else str(rating_val)).strip().upper()
+    norm = re.sub(r"[-_\s]+", " ", raw_up)
+    is_na_label = raw_up in _P4_NA_VALUES or norm in _P4_NA_VALUES
+    is_ok_label = norm in _P4_ASSESSED_VALUES
+    if norm and not (is_na_label or is_ok_label):
+        return "unassessed"
+    if entry.get("assessed") is False or is_na_label:
+        return "na"
+    if entry.get("assessed") is True or is_ok_label:
+        return "assessed"
+    return "unassessed"
+
+
+def validate_p4_security_design(project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Validate Phase 4 security design review completeness.
 
@@ -2368,7 +1837,7 @@ def validate_p4_security_design(project_root: str) -> Dict:
     - WARNING: design_matrix should cover all 16 domains
     - WARNING: Each domain should have a rating
     """
-    phase_data = load_phase_data(4, project_root)
+    phase_data = load_phase_data(4, project_root, session_id=session_id)
 
     if not phase_data:
         return {
@@ -2377,9 +1846,11 @@ def validate_p4_security_design(project_root: str) -> Dict:
             "message": "Phase 4 data not found. Run --extract first.",
         }
 
-    blocks = phase_data.get("blocks", phase_data)
+    blocks = _unwrap_blocks(phase_data)
     security_gaps = blocks.get("security_gaps", {})
     design_matrix = blocks.get("design_matrix", {})
+    if not design_matrix and isinstance(security_gaps, dict):
+        design_matrix = security_gaps.get("design_matrix", {})
 
     if not security_gaps:
         return {
@@ -2429,8 +1900,8 @@ def validate_p4_security_design(project_root: str) -> Dict:
                         "severity": "BLOCKING",
                     })
 
-            # Check severity
-            severity = gap.get("severity", "")
+            # Check severity (accept either severity or risk_level)
+            severity = gap.get("severity") or gap.get("risk_level", "")
             if severity and severity not in ["CRITICAL", "HIGH", "MEDIUM", "LOW"]:
                 warnings.append({
                     "type": "invalid_severity",
@@ -2446,24 +1917,41 @@ def validate_p4_security_design(project_root: str) -> Dict:
 
     for domain in SECURITY_DOMAINS:
         domain_entry = matrix_data.get(domain, {})
-        if domain_entry:
-            assessed_domains.add(domain)
-            rating = domain_entry.get("rating", domain_entry.get("status", ""))
-            if not rating:
-                warnings.append({
-                    "type": "missing_rating",
+        if isinstance(domain_entry, dict) and domain_entry:
+            if _p4_entry_assessment_state(domain_entry) != "unassessed":
+                assessed_domains.add(domain)
+            else:
+                blocking_issues.append({
+                    "type": "missing_domain_assessment",
                     "domain": domain,
-                    "issue": f"Domain {domain} missing rating",
-                    "severity": "WARNING",
+                    "issue": f"Domain {domain} missing explicit assessed boolean or completed rating/status",
+                    "severity": "BLOCKING",
                 })
 
-    missing_domains = set(SECURITY_DOMAINS) - assessed_domains
-    if missing_domains and design_matrix:
-        warnings.append({
-            "type": "incomplete_matrix",
-            "issue": f"Design matrix missing {len(missing_domains)} domains",
-            "missing_domains": list(missing_domains),
-            "severity": "WARNING",
+    if not design_matrix or not assessed_domains:
+        blocking_issues.append({
+            "type": "missing_design_matrix",
+            "issue": "Missing or empty design_matrix security domain assessments",
+            "severity": "BLOCKING",
+        })
+
+    core_domains = set(SECURITY_DOMAINS[:10])
+    missing_core = sorted(core_domains - assessed_domains)
+    if missing_core and design_matrix:
+        blocking_issues.append({
+            "type": "incomplete_core_matrix",
+            "issue": f"Design matrix missing core domains: {missing_core}",
+            "missing_domains": missing_core,
+            "severity": "BLOCKING",
+        })
+
+    missing_ext = sorted(set(SECURITY_DOMAINS[10:]) - assessed_domains)
+    if missing_ext and design_matrix:
+        blocking_issues.append({
+            "type": "incomplete_extended_matrix",
+            "issue": f"Design matrix missing {len(missing_ext)} extended domains: {missing_ext}",
+            "missing_domains": missing_ext,
+            "severity": "BLOCKING",
         })
 
     # Determine overall status
@@ -2486,16 +1974,16 @@ def validate_p4_security_design(project_root: str) -> Dict:
 
     # P4 Coverage Verification: Check P1 module + P2 dataflow coverage
     # This is called at P4 phase boundary to ensure complete traceability
-    coverage_result = verify_p4_coverage(project_root)
+    coverage_result = verify_p4_coverage(project_root, session_id=session_id)
     coverage_warnings = []
     coverage_blockers = []
 
-    if coverage_result.get("status") == "FAIL":
-        for blocker in coverage_result.get("blockers", []):
+    if coverage_result.get("status") in ("FAIL", "ERROR"):
+        for blocker in coverage_result.get("blockers", [coverage_result.get("error", "P4 coverage check failed")]):
             coverage_blockers.append({
                 "type": "coverage_gap",
                 "issue": blocker,
-                "severity": "WARNING",  # Coverage gaps are warnings, not blockers at P4
+                "severity": "BLOCKING",
             })
     elif coverage_result.get("status") == "WARN":
         for warning in coverage_result.get("warnings", []):
@@ -2506,7 +1994,28 @@ def validate_p4_security_design(project_root: str) -> Dict:
             })
 
     warnings.extend(coverage_warnings)
-    warnings.extend(coverage_blockers)
+    if coverage_blockers:
+        blocking_issues.extend(coverage_blockers)
+        return {
+            "status": "blocking",
+            "phase": 4,
+            "validation": "security_design",
+            "passed": False,
+            "gap_count": len(gaps_list),
+            "blocking_issues": blocking_issues,
+            "warnings": warnings,
+            "coverage_verification": {
+                "p1_module_coverage": coverage_result.get("p1_module_coverage", {}),
+                "p2_dataflow_coverage": coverage_result.get("p2_dataflow_coverage", {}),
+                "overall_coverage_percentage": coverage_result.get("overall_coverage_percentage", 0),
+            },
+            "message": "Phase 4 validation FAILED - uncovered P1 modules or P2 dataflows",
+            "options": [
+                "[1] FIX - Cover missing modules/dataflows in P4",
+                "[2] ACCEPT - Acknowledge limitations and continue",
+                "[3] ABORT - Terminate session",
+            ],
+        }
 
     return {
         "status": "passed",
@@ -2527,7 +2036,7 @@ def validate_p4_security_design(project_root: str) -> Dict:
     }
 
 
-def validate_p5_threat_inventory(project_root: str) -> Dict:
+def validate_p5_threat_inventory(project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Validate Phase 5 threat inventory completeness.
 
@@ -2538,7 +2047,7 @@ def validate_p5_threat_inventory(project_root: str) -> Dict:
     - BLOCKING: by_stride totals sum to total
     - WARNING: All STRIDE categories should be represented
     """
-    phase_data = load_phase_data(5, project_root)
+    phase_data = load_phase_data(5, project_root, session_id=session_id)
 
     if not phase_data:
         return {
@@ -2547,7 +2056,7 @@ def validate_p5_threat_inventory(project_root: str) -> Dict:
             "message": "Phase 5 data not found. Run --extract first.",
         }
 
-    blocks = phase_data.get("blocks", phase_data)
+    blocks = _unwrap_blocks(phase_data)
     threat_inventory = blocks.get("threat_inventory", {})
 
     if not threat_inventory:
@@ -2579,9 +2088,17 @@ def validate_p5_threat_inventory(project_root: str) -> Dict:
     threat_ids = []
     stride_counts = {'S': 0, 'T': 0, 'R': 0, 'I': 0, 'D': 0, 'E': 0}
 
-    for threat in threats_list:
+    for idx, threat in enumerate(threats_list):
         if isinstance(threat, dict):
             tid = threat.get("id", "")
+            if not tid:
+                blocking_issues.append({
+                    "type": "missing_threat_id",
+                    "index": idx,
+                    "issue": "Threat entry missing required id field",
+                    "severity": "BLOCKING",
+                })
+                continue
             threat_ids.append(tid)
 
             # Check ID format (support both formats)
@@ -2686,19 +2203,25 @@ def validate_p5_threat_inventory(project_root: str) -> Dict:
 
     # P5 Element Coverage Verification: Check P2 DFD element coverage
     # This is called at P5 phase boundary to ensure all elements have STRIDE analysis
-    element_coverage = verify_p5_element_coverage(project_root)
+    element_coverage = verify_p5_element_coverage(project_root, session_id=session_id)
     coverage_warnings = []
 
-    if element_coverage.get("status") in ["FAIL", "WARN"]:
+    if element_coverage.get("status") == "ERROR":
+        blocking_issues.append({
+            "type": "coverage_prerequisite_error",
+            "issue": "; ".join(element_coverage.get("blockers", [element_coverage.get("error", "P2 element coverage prerequisites missing")])),
+            "severity": "BLOCKING",
+        })
+    elif element_coverage.get("status") in ["FAIL", "WARN"]:
         uncovered = element_coverage.get("uncovered_elements", [])
         partial = element_coverage.get("partial_stride_elements", [])
 
         if uncovered:
-            coverage_warnings.append({
+            blocking_issues.append({
                 "type": "element_coverage_gap",
                 "issue": f"{len(uncovered)} P2 DFD elements have no STRIDE threats",
-                "uncovered_elements": [e.get("element_id") for e in uncovered[:5]],
-                "severity": "WARNING",
+                "uncovered_elements": [e.get("element_id") for e in uncovered[:10]],
+                "severity": "BLOCKING",
             })
 
         if partial:
@@ -2710,6 +2233,27 @@ def validate_p5_threat_inventory(project_root: str) -> Dict:
             })
 
     warnings.extend(coverage_warnings)
+    if blocking_issues:
+        return {
+            "status": "blocking",
+            "phase": 5,
+            "validation": "threat_inventory",
+            "passed": False,
+            "threat_count": actual_count,
+            "blocking_issues": blocking_issues,
+            "warnings": warnings,
+            "element_coverage_verification": {
+                "overall_coverage_percentage": element_coverage.get("overall_coverage_percentage", 0),
+                "stride_completeness": element_coverage.get("stride_completeness", 0),
+                "element_coverage": element_coverage.get("element_coverage", {}),
+            },
+            "message": "Phase 5 validation FAILED - P2 DFD elements missing STRIDE threats",
+            "options": [
+                "[1] FIX - Add STRIDE analysis for uncovered P2 elements",
+                "[2] ACCEPT - Acknowledge limitations and continue",
+                "[3] ABORT - Terminate session",
+            ],
+        }
 
     return {
         "status": "passed",
@@ -2728,7 +2272,7 @@ def validate_p5_threat_inventory(project_root: str) -> Dict:
     }
 
 
-def validate_p6_validated_risks(project_root: str) -> Dict:
+def validate_p6_validated_risks(project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Validate Phase 6 risk validation completeness.
 
@@ -2740,7 +2284,7 @@ def validate_p6_validated_risks(project_root: str) -> Dict:
     - WARNING: POC-xxx required for Critical/High priority
     - WARNING: attack_chains should be defined
     """
-    phase_data = load_phase_data(6, project_root)
+    phase_data = load_phase_data(6, project_root, session_id=session_id)
 
     if not phase_data:
         return {
@@ -2749,7 +2293,7 @@ def validate_p6_validated_risks(project_root: str) -> Dict:
             "message": "Phase 6 data not found. Run --extract first.",
         }
 
-    blocks = phase_data.get("blocks", phase_data)
+    blocks = _unwrap_blocks(phase_data)
     validated_risks = blocks.get("validated_risks", {})
     poc_details = blocks.get("poc_details", {})
     attack_chains = blocks.get("attack_chains", {})
@@ -2776,7 +2320,20 @@ def validate_p6_validated_risks(project_root: str) -> Dict:
     # Validate risk IDs and threat_refs
     vr_ids = []
     all_threat_refs = []
+    all_finding_gap_refs = set()
     critical_high_without_poc = []
+
+    def _collect_ref_tokens(raw_val) -> List[str]:
+        tokens: List[str] = []
+        items = [raw_val] if isinstance(raw_val, str) else (raw_val if isinstance(raw_val, list) else [])
+        for it in items:
+            if isinstance(it, str) and it.strip():
+                tokens.append(it.strip())
+            elif isinstance(it, dict):
+                tok = str(it.get("id") or it.get("threat_id") or it.get("gap_id") or it.get("finding_id") or "").strip()
+                if tok:
+                    tokens.append(tok)
+        return tokens
 
     for risk in risk_details:
         if isinstance(risk, dict):
@@ -2794,8 +2351,9 @@ def validate_p6_validated_risks(project_root: str) -> Dict:
                 })
 
             # Check threat_refs (CP2)
-            threat_refs = risk.get("threat_refs", [])
-            if not threat_refs:
+            raw_t_refs = risk.get("threat_refs") or risk.get("threat_ref") or risk.get("source_threats", [])
+            norm_t_refs = _collect_ref_tokens(raw_t_refs)
+            if not norm_t_refs:
                 blocking_issues.append({
                     "type": "missing_threat_refs",
                     "id": vr_id,
@@ -2803,7 +2361,12 @@ def validate_p6_validated_risks(project_root: str) -> Dict:
                     "severity": "BLOCKING",
                 })
             else:
-                all_threat_refs.extend(threat_refs)
+                all_threat_refs.extend(norm_t_refs)
+
+            all_finding_gap_refs.update(collect_gap_refs_from_risk(risk))
+            for k in ("finding_refs", "findings"):
+                for tok in _collect_ref_tokens(risk.get(k, [])):
+                    all_finding_gap_refs.add(tok)
 
             # Check POC for Critical/High
             priority = risk.get("priority", "")
@@ -2828,6 +2391,17 @@ def validate_p6_validated_risks(project_root: str) -> Dict:
     # P5.total = verified + theoretical + pending + excluded
     # Note: CP1 checkpoint uses 2-bucket form: consolidated + excluded = total
     #        where consolidated = verified + theoretical + pending (semantically equivalent)
+
+    # Extract excluded IDs across all keys & enforce zero active/excluded overlap (F-12)
+    excluded_threat_ids, excluded_all_ids, _ = extract_excluded_sets_from_p6(validated_risks)
+    active_excluded_overlap = sorted((set(all_threat_refs) & excluded_threat_ids) | (all_finding_gap_refs & excluded_all_ids))
+    if active_excluded_overlap:
+        blocking_issues.append({
+            "type": "active_excluded_overlap",
+            "ids": active_excluded_overlap[:10],
+            "issue": f"Threat(s) appear in BOTH active VRs and excluded_threats: {active_excluded_overlap[:10]}",
+            "severity": "BLOCKING",
+        })
 
     # Count conservation check (basic)
     declared_counts = risk_summary.get("total_verified", 0) + \
@@ -2884,7 +2458,7 @@ def validate_p6_validated_risks(project_root: str) -> Dict:
 
     # P6 Findings Coverage Verification: Check P1-P5 findings coverage + count conservation
     # This is called at P6 phase boundary to ensure complete traceability
-    findings_coverage = verify_p6_findings_coverage(project_root)
+    findings_coverage = verify_p6_findings_coverage(project_root, session_id=session_id)
     coverage_blockers = []
     coverage_warnings = []
 
@@ -2903,6 +2477,17 @@ def validate_p6_validated_risks(project_root: str) -> Dict:
                 "issue": warning,
                 "severity": "WARNING",
             })
+    elif findings_coverage.get("status") not in ("PASS", "WARN"):
+        err_msgs = findings_coverage.get("blockers") or [
+            findings_coverage.get("error") or f"P6 findings coverage returned {findings_coverage.get('status')}"
+        ]
+        for blocker in err_msgs:
+            coverage_blockers.append({
+                "type": "findings_coverage_error",
+                "issue": blocker,
+                "severity": "BLOCKING",
+            })
+        blocking_issues.extend(coverage_blockers)
 
     warnings.extend(coverage_warnings)
 
@@ -2943,7 +2528,7 @@ def validate_p6_validated_risks(project_root: str) -> Dict:
     }
 
 
-def validate_p7_mitigation_plan(project_root: str) -> Dict:
+def validate_p7_mitigation_plan(project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Validate Phase 7 mitigation plan completeness.
 
@@ -2954,7 +2539,7 @@ def validate_p7_mitigation_plan(project_root: str) -> Dict:
     - WARNING: Every VR-xxx should have at least one MIT-xxx
     - WARNING: roadmap should be defined with timeline
     """
-    phase_data = load_phase_data(7, project_root)
+    phase_data = load_phase_data(7, project_root, session_id=session_id)
 
     if not phase_data:
         return {
@@ -2963,7 +2548,7 @@ def validate_p7_mitigation_plan(project_root: str) -> Dict:
             "message": "Phase 7 data not found. Run --extract first.",
         }
 
-    blocks = phase_data.get("blocks", phase_data)
+    blocks = _unwrap_blocks(phase_data)
     mitigation_plan = blocks.get("mitigation_plan", {})
     roadmap = blocks.get("roadmap", {})
 
@@ -3051,26 +2636,26 @@ def validate_p7_mitigation_plan(project_root: str) -> Dict:
         })
 
     # Cross-validate with P6 VRs (try to load P6 for comparison)
-    p6_data = load_phase_data(6, project_root)
+    p6_data = load_phase_data(6, project_root, session_id=session_id)
     if p6_data:
-        p6_blocks = p6_data.get("blocks", {})
+        p6_blocks = _unwrap_blocks(p6_data)
         p6_risks = p6_blocks.get("validated_risks", {})
         risk_details = p6_risks.get("risk_details", p6_risks.get("risks", []))
 
         p6_vr_ids = set()
         for risk in risk_details:
             if isinstance(risk, dict):
-                vr_id = risk.get("id", "")
+                vr_id = risk.get("id") or risk.get("vr_id") or risk.get("risk_id", "")
                 if vr_id:
                     p6_vr_ids.add(vr_id)
 
         uncovered_vrs = p6_vr_ids - covered_vrs
         if uncovered_vrs:
-            warnings.append({
+            blocking_issues.append({
                 "type": "uncovered_risks",
                 "issue": f"{len(uncovered_vrs)} VRs without mitigation",
-                "uncovered": list(uncovered_vrs)[:5],
-                "severity": "WARNING",
+                "uncovered": sorted(list(uncovered_vrs))[:10],
+                "severity": "BLOCKING",
             })
 
     # Roadmap validation (WARNING)
@@ -3125,13 +2710,14 @@ def validate_p7_mitigation_plan(project_root: str) -> Dict:
     }
 
 
-def validate_phase(phase: int, project_root: str) -> Dict:
+def validate_phase(phase: int, project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Route to appropriate phase-specific validation function.
 
     Args:
         phase: Phase number (1-8)
         project_root: Project root directory
+        session_id: Optional session ID
 
     Returns:
         Dict with validation results including:
@@ -3154,11 +2740,11 @@ def validate_phase(phase: int, project_root: str) -> Dict:
     }
 
     if phase in validators:
-        return validators[phase](project_root)
+        return validators[phase](project_root, session_id=session_id)
 
     # Phase 8 uses generic validation (reports, not data blocks)
     if phase == 8:
-        return _validate_p8_reports(project_root)
+        return _validate_p8_reports(project_root, session_id=session_id)
 
     # Unknown phase
     return {
@@ -3168,7 +2754,7 @@ def validate_phase(phase: int, project_root: str) -> Dict:
     }
 
 
-def _validate_p8_reports(project_root: str) -> Dict:
+def _validate_p8_reports(project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Validate Phase 8 report generation completeness.
 
@@ -3185,32 +2771,351 @@ def _validate_p8_reports(project_root: str) -> Dict:
             "action_required": "FIX",
         }
 
-    required_reports = [
-        "RISK-ASSESSMENT-REPORT",
-        "RISK-INVENTORY",
-        "MITIGATION-MEASURES",
-        "PENETRATION-TEST-PLAN",
-        "ARCHITECTURE-ANALYSIS",
-        "DFD-DIAGRAM",
-        "COMPLIANCE-REPORT",
-        "ATTACK-PATH-VALIDATION",
-    ]
+    session = load_session(project_root, session_id)
+    p8_data = load_phase_data(8, project_root, session_id=session_id)
+    p8_blocks = _unwrap_blocks(p8_data) if p8_data else {}
+    target_sid = session_id or (session.get("session_id") if isinstance(session, dict) else None)
+    manifest_sid = (
+        (p8_data.get("session_id") if isinstance(p8_data, dict) else None)
+        or (p8_blocks.get("session_id") if isinstance(p8_blocks, dict) else None)
+    )
+    if p8_data is not None and target_sid and str(manifest_sid or "") != str(target_sid):
+        return {
+            "status": "blocking",
+            "phase": 8,
+            "validation": "reports",
+            "passed": False,
+            "blocking_issues": [{
+                "type": "session_mismatch",
+                "issue": f"P8 manifest session_id ({manifest_sid!r}) does not match active session ({target_sid!r})",
+                "severity": "BLOCKING",
+            }],
+            "message": f"Phase 8 validation FAILED - P8 manifest session_id ({manifest_sid!r}) does not match {target_sid!r}",
+            "action_required": "FIX",
+        }
+
+    gen_summary = p8_blocks.get("generation_summary") if isinstance(p8_blocks.get("generation_summary"), dict) else {}
+    manifest = (
+        gen_summary
+        or p8_blocks.get("report_manifest")
+        or p8_blocks.get("deliverables")
+        or p8_blocks.get("generated_reports")
+        or {}
+    )
+    manifest_entries = []
+    if isinstance(manifest, dict):
+        manifest_entries = manifest.get("generated_reports", manifest.get("reports", manifest.get("files", []))) or []
+    elif isinstance(manifest, list):
+        manifest_entries = manifest
+
+    # P8R (T-09) generates per-VR detailed reports in detailed/, whereas the 8-report mode
+    # corresponds to --debug / manifest >4 reports (standard mode always outputs 4 core reports).
+    debug_flag = bool(session and session.get("debug")) or (
+        isinstance(gen_summary, dict) and str(gen_summary.get("mode", "")).lower() == "debug"
+    )
+    manifest_has_extra = (
+        (isinstance(gen_summary.get("total_reports"), int) and gen_summary["total_reports"] > 4)
+        or len(manifest_entries) > 4
+    )
+    detailed_mode = debug_flag or manifest_has_extra
+
+    if detailed_mode:
+        required_reports = [
+            "RISK-ASSESSMENT-REPORT",
+            "RISK-INVENTORY",
+            "MITIGATION-MEASURES",
+            "PENETRATION-TEST-PLAN",
+            "ARCHITECTURE-ANALYSIS",
+            "DFD-DIAGRAM",
+            "COMPLIANCE-REPORT",
+            "ATTACK-PATH-VALIDATION",
+        ]
+    else:
+        required_reports = list(FINAL_REPORTS)
 
     found_reports = []
     missing_reports = []
 
-    # Glob once, iterate cached list (M13 fix: was 8 redundant globs)
-    all_md_files = list(report_dir.glob("**/*.md"))
+    raw_proj = str((session or {}).get("project_name", "") or "")
+    proj_prefix = re.sub(r"[^A-Za-z0-9-]+", "-", raw_proj.upper()).strip("-")
+    excluded_parts = {".phase_working", "detailed", "archive", "archives"}
+
+    min_report_mtime_ns = None
+    if isinstance(session, dict):
+        if isinstance(session.get("created_fs_mtime_ns"), int):
+            min_report_mtime_ns = session["created_fs_mtime_ns"]
+        elif session.get("started_at"):
+            try:
+                started_dt = datetime.fromisoformat(str(session["started_at"]))
+                min_report_mtime_ns = int((started_dt.timestamp() - 0.05) * 1_000_000_000)
+            except ValueError:
+                min_report_mtime_ns = None
+
+    # Collect files/projects claimed by sibling overlapping sessions so foreign deliverables cannot pass A's P8 check
+    sibling_claims: Dict[str, Tuple[int, bool]] = {}
+    same_project_sibling_exists = False
+    any_sibling_exists = False
+    own_man_mtime_ns: Optional[int] = None
+    session_reports_dir: Optional[Path] = None
+    try:
+        pw_dir = _safe_working_root(project_root)
+        if target_sid:
+            own_sdir = _safe_session_dir(project_root, str(target_sid))
+            own_man = own_sdir / "data" / "P8_report_manifest.yaml"
+            if own_man.exists() and not own_man.is_symlink():
+                own_man_mtime_ns = own_man.stat().st_mtime_ns
+            sr_cand = own_sdir / "reports"
+            if sr_cand.exists() and not sr_cand.is_symlink():
+                session_reports_dir = sr_cand
+        if pw_dir.exists() and not pw_dir.is_symlink():
+            for sib_dir in pw_dir.iterdir():
+                if not sib_dir.is_dir() or sib_dir.is_symlink() or sib_dir.name == str(target_sid):
+                    continue
+                any_sibling_exists = True
+                sib_sess_file = sib_dir / "_session.yaml"
+                sib_sess: Dict[str, Any] = {}
+                if sib_sess_file.exists() and not sib_sess_file.is_symlink():
+                    try:
+                        sib_sess = _safe_load_yaml_unique(sib_sess_file) or {}
+                    except (ValueError, yaml.YAMLError, OSError):
+                        sib_sess = {}
+                sib_raw_proj = str(sib_sess.get("project_name", "") or "")
+                sib_prefix = re.sub(r"[^A-Za-z0-9-]+", "-", sib_raw_proj.upper()).strip("-")
+                if sib_prefix == proj_prefix:
+                    same_project_sibling_exists = True
+                sib_man = sib_dir / "data" / "P8_report_manifest.yaml"
+                if not sib_man.exists() or sib_man.is_symlink():
+                    continue
+                try:
+                    sib_mtime_ns = sib_man.stat().st_mtime_ns
+                    sib_active = (str(sib_sess.get("status", "in_progress") or "in_progress") != "completed")
+                    sib_data = _safe_load_yaml_unique(sib_man) or {}
+                    sib_blocks = _unwrap_blocks(sib_data)
+                    sib_gen = sib_blocks.get("generation_summary") if isinstance(sib_blocks.get("generation_summary"), dict) else {}
+                    sib_entries = sib_gen.get("generated_reports", []) if isinstance(sib_gen, dict) else []
+                    for se in (sib_entries or []):
+                        rp = (se.get("name") or se.get("path") or se.get("file") or "") if isinstance(se, dict) else (se if isinstance(se, str) else "")
+                        if rp:
+                            rname_u = Path(str(rp)).name.upper()
+                            prev_c = sibling_claims.get(rname_u)
+                            if prev_c is None or sib_mtime_ns > prev_c[0] or (sib_active and not prev_c[1]):
+                                sibling_claims[rname_u] = (sib_mtime_ns, sib_active or (prev_c[1] if prev_c else False))
+                except (ValueError, yaml.YAMLError, OSError):
+                    continue
+    except ValueError as exc:
+        return {
+            "status": "blocking",
+            "phase": 8,
+            "validation": "reports",
+            "passed": False,
+            "blocking_issues": [{"type": "unsafe_working_root", "issue": str(exc), "severity": "BLOCKING"}],
+            "message": f"Phase 8 validation FAILED - {exc}",
+            "action_required": "FIX",
+        }
+
+    report_dir_resolved = report_dir.resolve()
+    manifest_entry_digests: Dict[Path, str] = {}
+    for entry in (manifest_entries or []):
+        if isinstance(entry, dict):
+            rp = entry.get("name") or entry.get("path") or entry.get("file") or ""
+            sha_v = str(entry.get("sha256") or "").strip().lower()
+            if rp and sha_v:
+                cand_e = Path(str(rp))
+                if not cand_e.is_absolute():
+                    rel_c = Path(project_root) / cand_e
+                    rep_c = report_dir / cand_e
+                    cand_e = rel_c if rel_c.exists() else rep_c
+                try:
+                    manifest_entry_digests[cand_e.resolve()] = sha_v
+                except OSError:
+                    continue
+
+    # Glob once, iterate cached list (M13 fix: exclude .phase_working, detailed, archive subdirs, symlinks, stale & overlapping-session files)
+    all_md_files = []
+    for f in report_dir.glob("**/*.md"):
+        if f.is_symlink() or any(part.lower() in excluded_parts for part in f.parts):
+            continue
+        try:
+            f_mtime_ns = f.stat().st_mtime_ns
+            f_res = f.resolve()
+        except OSError:
+            continue
+        if min_report_mtime_ns is not None and f_mtime_ns < min_report_mtime_ns:
+            continue
+        fname_up = f.name.upper()
+        exp_sha = manifest_entry_digests.get(f_res)
+        try:
+            f_bytes = f.read_bytes()
+            f_sha = hashlib.sha256(f_bytes).hexdigest()
+        except OSError:
+            continue
+        # H11: A manifest SHA-256 that contradicts on-disk bytes always invalidates ownership
+        if exp_sha and f_sha != exp_sha:
+            continue
+
+        sib_claim = sibling_claims.get(fname_up)
+        is_unprefixed_shared = any_sibling_exists and (not proj_prefix or not fname_up.startswith(f"{proj_prefix}-"))
+        require_provenance = (sib_claim is not None) or same_project_sibling_exists or is_unprefixed_shared
+        if require_provenance:
+            f_text = f_bytes.decode("utf-8", errors="ignore")
+            declared_sids: Set[str] = set()
+            # Frontmatter must literally begin at raw byte 0 (preventing non-UTF-8 prefix bytes from stripping before match)
+            fm_match = (
+                re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", f_text, flags=re.DOTALL)
+                if f_bytes.startswith((b"---\n", b"---\r\n"))
+                else None
+            )
+            md_body = f_text
+            if fm_match:
+                try:
+                    fm_data = _safe_load_yaml_unique(fm_match.group(1))
+                except (ValueError, yaml.YAMLError):
+                    fm_data = None
+                if isinstance(fm_data, dict):
+                    md_body = f_text[fm_match.end():]
+                    top_sid = fm_data.get("session_id")
+                    if isinstance(top_sid, (str, int)) and not isinstance(top_sid, bool):
+                        top_sid_s = str(top_sid).strip()
+                        if re.fullmatch(r"[A-Za-z0-9_.-]+", top_sid_s):
+                            declared_sids.add(top_sid_s)
+            # Parse body via CommonMark AST + stdlib HTMLParser keeping RCDATA state across paragraphs while isolating blocks (H11)
+            comment_nodes: List[str] = []
+
+            class _CommentCollector(HTMLParser):
+                _RCDATA_TAGS = ("textarea", "title", "xmp", "iframe", "noembed", "noframes", "style", "script")
+
+                def __init__(self) -> None:
+                    super().__init__(convert_charrefs=False)
+
+                def handle_starttag(self, tag: str, attrs: Any) -> None:
+                    if tag.lower() in self._RCDATA_TAGS:
+                        self.set_cdata_mode(tag.lower())
+
+                def handle_comment(self, data: str) -> None:
+                    comment_nodes.append(data)
+
+            try:
+                from markdown_it import MarkdownIt
+                inline_collector = _CommentCollector()
+                for tok in MarkdownIt("commonmark").parse(md_body):
+                    if tok.type == "html_block" and tok.content:
+                        if inline_collector.cdata_elem is not None:
+                            inline_collector.feed(tok.content)
+                        else:
+                            blk_collector = _CommentCollector()
+                            blk_collector.feed(tok.content)
+                            blk_collector.close()
+                    elif tok.children:
+                        inline_html = "".join(
+                            child.content
+                            for child in tok.children
+                            if child.type == "html_inline" and child.content
+                        )
+                        if inline_html:
+                            inline_collector.feed(inline_html)
+                inline_collector.close()
+            except ImportError:
+                # Fail closed on body HTML comments when markdown-it-py is absent; rely on manifest sha256, session/reports/, or byte-0 frontmatter
+                pass
+            for comment_text in comment_nodes:
+                for m in re.finditer(
+                    r"\bsession_id\s*[:=]\s*['\"]?([A-Za-z0-9_.-]+)['\"]?",
+                    comment_text,
+                    flags=re.IGNORECASE,
+                ):
+                    declared_sids.add(m.group(1))
+
+            if declared_sids and (not target_sid or declared_sids != {str(target_sid)}):
+                continue
+
+            f_owned_by_curr = False
+            try:
+                if exp_sha and f_sha == exp_sha:
+                    f_owned_by_curr = True
+                elif target_sid and str(target_sid) in declared_sids:
+                    f_owned_by_curr = True
+                elif session_reports_dir is not None:
+                    sr_copy = session_reports_dir / f.name
+                    if sr_copy.exists() and not sr_copy.is_symlink() and hashlib.sha256(sr_copy.read_bytes()).hexdigest() == f_sha:
+                        f_owned_by_curr = True
+            except OSError:
+                f_owned_by_curr = False
+            if not f_owned_by_curr:
+                continue
+        all_md_files.append(f)
+
+    manifest_matched_names: Set[str] = set()
+    if manifest_entries:
+        for entry in manifest_entries:
+            rel_path = (entry.get("name") or entry.get("path") or entry.get("file") or "") if isinstance(entry, dict) else (entry if isinstance(entry, str) else "")
+            if rel_path:
+                manifest_matched_names.add(Path(str(rel_path)).name.upper())
+
+    # Verify explicit paths, statuses & resolved-file digest/provenance in P8 manifest before matching required_reports
+    valid_md_resolved = {f.resolve(): f for f in all_md_files}
+    verified_manifest_resolved: Set[Path] = set()
+    for entry in manifest_entries:
+        entry_sha = ""
+        if isinstance(entry, dict):
+            entry_status = str(entry.get("status", "")).strip().lower()
+            entry_sha = str(entry.get("sha256") or "").strip().lower()
+            rel_path = entry.get("name") or entry.get("path") or entry.get("file") or ""
+            if entry_status in ("failed", "error", "missing", "pending") and rel_path and str(rel_path) not in missing_reports:
+                missing_reports.append(f"{rel_path} (status={entry_status})")
+                continue
+        else:
+            rel_path = entry if isinstance(entry, str) else ""
+        if rel_path:
+            candidate = Path(rel_path)
+            if not candidate.is_absolute():
+                rel_candidate = Path(project_root) / rel_path
+                rep_candidate = report_dir / rel_path
+                candidate = rel_candidate if rel_candidate.exists() else rep_candidate
+            if not candidate.exists() or candidate.is_symlink() or not candidate.is_file():
+                if str(rel_path) not in missing_reports:
+                    missing_reports.append(str(rel_path))
+                continue
+            try:
+                cand_res = candidate.resolve()
+                cand_res.relative_to(report_dir_resolved)
+            except (OSError, ValueError):
+                if str(rel_path) not in missing_reports:
+                    missing_reports.append(f"{rel_path} (outside_report_dir)")
+                continue
+            if entry_sha:
+                try:
+                    cand_sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
+                except OSError:
+                    cand_sha = ""
+                if cand_sha != entry_sha:
+                    missing_reports.append(f"{rel_path} (sha256_mismatch)")
+                    continue
+            if candidate.suffix.lower() == ".md" and cand_res not in valid_md_resolved:
+                missing_reports.append(f"{rel_path} (unverified_or_foreign)")
+                continue
+            verified_manifest_resolved.add(cand_res)
 
     for report_name in required_reports:
+        rep_u = report_name.upper()
         found = False
         for f in all_md_files:
-            if report_name.upper() in f.name.upper():
+            fname_u = f.name.upper()
+            matches_project = (
+                fname_u == f"{rep_u}.MD"
+                or (bool(proj_prefix) and fname_u == f"{proj_prefix}-{rep_u}.MD")
+                or (not proj_prefix and rep_u in fname_u)
+            )
+            if matches_project and (not manifest_entries or f.resolve() in verified_manifest_resolved):
                 found = True
                 found_reports.append(f.name)
                 break
         if not found:
             missing_reports.append(report_name)
+
+    if not p8_data:
+        missing_reports.append("P8_report_manifest.yaml")
+    elif not manifest_entries or not manifest_matched_names:
+        missing_reports.append("P8_report_manifest.generation_summary.generated_reports")
 
     if missing_reports:
         return {
@@ -3230,7 +3135,22 @@ def _validate_p8_reports(project_root: str) -> Dict:
 
     # P8 Attack Path Coverage Verification: Check pentest covers P6 attack paths
     # This is called at P8 phase boundary to ensure complete test coverage
-    attack_coverage = verify_p8_attack_coverage(project_root)
+    attack_coverage = verify_p8_attack_coverage(project_root, session_id=session_id)
+    if attack_coverage.get("status") in ("ERROR", "FAIL"):
+        return {
+            "status": "blocking",
+            "phase": 8,
+            "validation": "reports",
+            "passed": False,
+            "found_reports": found_reports,
+            "blocking_issues": [{"type": "attack_coverage_error", "issue": "; ".join(attack_coverage.get("blockers", [attack_coverage.get("error", "P8 attack coverage failed")])), "severity": "BLOCKING"}],
+            "message": f"Phase 8 validation FAILED - {attack_coverage.get('status')}: attack coverage incomplete",
+            "options": [
+                "[1] FIX - Ensure P6 risk/path/chain coverage in P8 test plan",
+                "[2] ACCEPT - Acknowledge limitations and continue",
+                "[3] ABORT - Terminate session",
+            ],
+        }
     coverage_warnings = []
 
     if attack_coverage.get("status") in ["FAIL", "WARN"]:
@@ -3277,7 +3197,8 @@ def _validate_p8_reports(project_root: str) -> Dict:
 def aggregate_phases(
     phases: List[int],
     project_root: str,
-    format_type: str = "summary"
+    format_type: str = "summary",
+    session_id: Optional[str] = None
 ) -> Dict:
     """
     Aggregate data from multiple phases.
@@ -3286,6 +3207,7 @@ def aggregate_phases(
         phases: List of phase numbers to aggregate
         project_root: Project root directory
         format_type: "summary" or "full"
+        session_id: Optional session ID
 
     Returns:
         Aggregated data
@@ -3298,14 +3220,14 @@ def aggregate_phases(
     }
 
     for phase in phases:
-        phase_data = load_phase_data(phase, project_root)
+        phase_data = load_phase_data(phase, project_root, session_id=session_id)
 
         if phase_data:
             result["phases_found"].append(phase)
 
             if format_type == "summary":
                 # Summary: block names and counts only
-                blocks = phase_data.get("blocks", {})
+                blocks = _unwrap_blocks(phase_data)
                 result["aggregated_data"][f"phase{phase}"] = {
                     "extracted_at": phase_data.get("extracted_at"),
                     "blocks": {
@@ -3333,159 +3255,10 @@ def aggregate_phases(
 # ============================================================================
 
 # Regex patterns for content parsing (from validate_count_conservation.py)
-_THREAT_PATTERN = re.compile(r'T-[STRIDE]-[A-Z]+-\d{3}(?:-\d{3})?')
+_THREAT_PATTERN = re.compile(r'T-[STRIDE]-(?:[A-Z]+-)?[A-Z0-9]+-\d{3}(?:-\d{3})?')
 _VR_PATTERN = re.compile(r'VR-\d{3,}')  # L2: 3+ digits for >999 VRs
 _TOTAL_PATTERN = re.compile(r'(?:total|总数|总计)[\s:]*(\d+)', re.IGNORECASE)
 _THREAT_REF_PATTERN = re.compile(r'threat_refs?\s*[:\|]\s*\[?([^\]\n]+)\]?', re.IGNORECASE)
-
-
-def extract_threat_ids_from_phase_data(phase5_data: Dict) -> Tuple[int, List[str]]:
-    """
-    Extract threat IDs from phase 5 structured data.
-
-    Args:
-        phase5_data: Phase 5 data loaded via load_phase_data()
-
-    Returns:
-        Tuple of (declared_total, list_of_threat_ids)
-    """
-    if not phase5_data:
-        return 0, []
-
-    blocks = phase5_data.get("blocks", {})
-    threat_inventory = blocks.get("threat_inventory", {})
-
-    threats = []
-
-    # Handle different data structures
-    if isinstance(threat_inventory, dict):
-        # Check for 'threats' key
-        threat_list = threat_inventory.get("threats", [])
-        if isinstance(threat_list, list):
-            for threat in threat_list:
-                if isinstance(threat, dict):
-                    threat_id = threat.get("id") or threat.get("threat_id")
-                    if threat_id:
-                        threats.append(threat_id)
-        # Check for summary total
-        summary = threat_inventory.get("summary", {})
-        declared_total = summary.get("total", len(threats))
-    elif isinstance(threat_inventory, list):
-        # Direct list of threats
-        for threat in threat_inventory:
-            if isinstance(threat, dict):
-                threat_id = threat.get("id") or threat.get("threat_id")
-                if threat_id:
-                    threats.append(threat_id)
-        declared_total = len(threats)
-    else:
-        declared_total = 0
-
-    # Deduplicate
-    threats = list(set(threats))
-
-    return declared_total, threats
-
-
-def extract_vr_mapping_from_phase_data(phase6_data: Dict) -> Dict[str, List[str]]:
-    """
-    Extract VR to threat_refs mapping from phase 6 data.
-
-    Args:
-        phase6_data: Phase 6 data loaded via load_phase_data()
-
-    Returns:
-        Dict mapping VR IDs to their threat_refs (e.g., {'VR-001': ['T-S-P1-001', ...]})
-    """
-    if not phase6_data:
-        return {}
-
-    blocks = phase6_data.get("blocks", {})
-    validated_risks = blocks.get("validated_risks", {})
-
-    vr_mapping = {}
-
-    # Handle different data structures
-    if isinstance(validated_risks, dict):
-        risk_list = validated_risks.get("risk_details", validated_risks.get("risks", []))
-    elif isinstance(validated_risks, list):
-        risk_list = validated_risks
-    else:
-        risk_list = []
-
-    for risk in risk_list:
-        if isinstance(risk, dict):
-            vr_id = risk.get("id") or risk.get("vr_id")
-            if vr_id:
-                # Get threat_refs (can be 'threat_refs', 'threat_ref', or 'source_threats')
-                refs = risk.get("threat_refs") or risk.get("threat_ref") or risk.get("source_threats", [])
-                if isinstance(refs, str):
-                    refs = [refs]
-                elif not isinstance(refs, list):
-                    refs = []
-                vr_mapping[vr_id] = list(set(refs))
-
-    return vr_mapping
-
-
-def extract_excluded_from_phase_data(phase6_data: Dict) -> List[str]:
-    """
-    Extract excluded threat IDs from phase 6 data.
-
-    Args:
-        phase6_data: Phase 6 data loaded via load_phase_data()
-
-    Returns:
-        List of excluded threat IDs
-    """
-    if not phase6_data:
-        return []
-
-    blocks = phase6_data.get("blocks", {})
-
-    excluded = []
-
-    # Check in validated_risks block for excluded section
-    validated_risks = blocks.get("validated_risks", {})
-    if isinstance(validated_risks, dict):
-        excluded_threats = validated_risks.get("excluded_threats", [])
-        if isinstance(excluded_threats, list):
-            for threat in excluded_threats:
-                if isinstance(threat, str):
-                    excluded.append(threat)
-                elif isinstance(threat, dict):
-                    threat_id = threat.get("id") or threat.get("threat_id")
-                    if threat_id:
-                        excluded.append(threat_id)
-
-        # Also check for threat_disposition block
-        threat_disposition = validated_risks.get("threat_disposition", {})
-        if isinstance(threat_disposition, dict):
-            excluded_list = threat_disposition.get("excluded", [])
-            if isinstance(excluded_list, list):
-                for threat in excluded_list:
-                    if isinstance(threat, str):
-                        excluded.append(threat)
-                    elif isinstance(threat, dict):
-                        threat_id = threat.get("id") or threat.get("threat_id")
-                        if threat_id:
-                            excluded.append(threat_id)
-
-    return list(set(excluded))
-
-
-def extract_vr_ids_from_phase_data(phase6_data: Dict) -> List[str]:
-    """
-    Extract all unique VR IDs from phase 6 data.
-
-    Args:
-        phase6_data: Phase 6 data loaded via load_phase_data()
-
-    Returns:
-        Sorted list of unique VR IDs
-    """
-    vr_mapping = extract_vr_mapping_from_phase_data(phase6_data)
-    return sorted(list(vr_mapping.keys()))
 
 
 # ============================================================================
@@ -3620,7 +3393,11 @@ def extract_vr_ids_from_markdown(content: str) -> List[str]:
 # Main Checkpoint Validation Functions
 # ============================================================================
 
-def validate_cp1_threat_conservation(project_root: str, markdown_mode: bool = False) -> Dict:
+def validate_cp1_threat_conservation(
+    project_root: str,
+    markdown_mode: bool = False,
+    session_id: Optional[str] = None
+) -> Dict:
     """
     CP1: Validate P5 → P6 threat count conservation.
 
@@ -3629,6 +3406,7 @@ def validate_cp1_threat_conservation(project_root: str, markdown_mode: bool = Fa
     Args:
         project_root: Project root directory
         markdown_mode: If True, parse from raw Markdown files instead of phase_data
+        session_id: Optional session ID
 
     Returns:
         Dict with checkpoint, status (PASS/FAIL/WARN), details, message
@@ -3641,6 +3419,8 @@ def validate_cp1_threat_conservation(project_root: str, markdown_mode: bool = Fa
         p6_file = None
 
         for f in report_dir.glob('**/*.md'):
+            if f.is_symlink() or any(part.lower() in (".phase_working", "detailed", "archive", "archives") for part in f.parts):
+                continue
             name = f.name.upper()
             if 'P5' in name or 'STRIDE-THREAT' in name:
                 p5_file = f
@@ -3663,8 +3443,8 @@ def validate_cp1_threat_conservation(project_root: str, markdown_mode: bool = Fa
                 "details": {"report_dir": str(report_dir)},
             }
 
-        p5_content = p5_file.read_text(encoding='utf-8')
-        p6_content = p6_file.read_text(encoding='utf-8')
+        p5_content = _safe_read_bytes(p5_file, allowed_root=Path(project_root)).decode('utf-8')
+        p6_content = _safe_read_bytes(p6_file, allowed_root=Path(project_root)).decode('utf-8')
 
         p5_total, p5_threats = extract_threat_ids_from_markdown(p5_content)
         vr_mapping = extract_vr_mapping_from_markdown(p6_content)
@@ -3672,8 +3452,8 @@ def validate_cp1_threat_conservation(project_root: str, markdown_mode: bool = Fa
 
     else:
         # Use phase_data
-        p5_data = load_phase_data(5, project_root)
-        p6_data = load_phase_data(6, project_root)
+        p5_data = load_phase_data(5, project_root, session_id=session_id)
+        p6_data = load_phase_data(6, project_root, session_id=session_id)
 
         if not p5_data:
             return {
@@ -3701,8 +3481,9 @@ def validate_cp1_threat_conservation(project_root: str, markdown_mode: bool = Fa
         consolidated.extend(refs)
     consolidated = list(set(consolidated))
 
-    # Detect overlap between consolidated and excluded (M10 fix)
+    # Detect overlap between active consolidated threats and excluded threats BEFORE union/subtraction (F-12, AR-102)
     overlap = set(consolidated) & set(excluded)
+    active_excluded_overlap = sorted(overlap)
 
     # Calculate using union to avoid double-counting overlapping threats
     consolidated_count = len(consolidated)
@@ -3714,13 +3495,40 @@ def validate_cp1_threat_conservation(project_root: str, markdown_mode: bool = Fa
         "p5_total": p5_total,
         "consolidated": consolidated_count,
         "excluded": excluded_count,
+        "p6_excluded": excluded_count,
         "accounted": total_accounted,
         "formula": f"{consolidated_count} consolidated + {excluded_count} excluded = {total_accounted} unique",
     }
 
-    if overlap:
-        details["overlap"] = sorted(overlap)
-        details["overlap_warning"] = f"{len(overlap)} threat(s) in both consolidated and excluded: {sorted(overlap)}"
+    if active_excluded_overlap:
+        details["overlap"] = active_excluded_overlap
+        details["active_excluded_overlap"] = active_excluded_overlap
+        details["overlap_warning"] = (
+            f"{len(active_excluded_overlap)} threat(s) appear in BOTH active VRs and excluded_threats: "
+            f"{active_excluded_overlap}"
+        )
+        return {
+            "checkpoint": "CP1",
+            "status": "FAIL",
+            "message": (
+                f"Threat disposition conflict: {len(active_excluded_overlap)} threat(s) cannot be both active and excluded"
+            ),
+            "details": details,
+        }
+
+    # Exact ID set conservation check (reject missing or unknown/forged IDs even when P5 yields 0 IDs)
+    p5_set = set(p5_threats)
+    missing_ids = sorted(p5_set - all_accounted)
+    unknown_ids = sorted(all_accounted - p5_set)
+    if missing_ids or unknown_ids:
+        details["missing_ids"] = missing_ids
+        details["unknown_ids"] = unknown_ids
+        return {
+            "checkpoint": "CP1",
+            "status": "FAIL",
+            "message": f"Threat ID set conservation failed: {len(missing_ids)} missing, {len(unknown_ids)} unknown IDs",
+            "details": details,
+        }
 
     # Determine status
     if total_accounted == p5_total:
@@ -3742,232 +3550,17 @@ def validate_cp1_threat_conservation(project_root: str, markdown_mode: bool = Fa
         excess = total_accounted - p5_total
         return {
             "checkpoint": "CP1",
-            "status": "WARN",
+            "status": "FAIL",
             "message": f"Excess {excess} threats counted. Expected {p5_total}, got {total_accounted}",
             "details": details,
         }
 
 
-def validate_cp2_vr_threat_refs(project_root: str, markdown_mode: bool = False) -> Dict:
-    """
-    CP2: Validate every VR has at least one threat_ref.
-
-    Args:
-        project_root: Project root directory
-        markdown_mode: If True, parse from raw Markdown files
-
-    Returns:
-        Dict with checkpoint, status (PASS/FAIL/WARN), details, message
-    """
-    report_dir = Path(project_root) / "Risk_Assessment_Report"
-
-    if markdown_mode:
-        p6_file = None
-        for f in report_dir.glob('**/*.md'):
-            name = f.name.upper()
-            if 'P6' in name or 'RISK-VALIDATION' in name:
-                p6_file = f
-                break
-
-        if not p6_file:
-            return {
-                "checkpoint": "CP2",
-                "status": "WARN",
-                "message": "P6 markdown file not found",
-                "details": {"report_dir": str(report_dir)},
-            }
-
-        p6_content = p6_file.read_text(encoding='utf-8')
-        vr_mapping = extract_vr_mapping_from_markdown(p6_content)
-    else:
-        p6_data = load_phase_data(6, project_root)
-
-        if not p6_data:
-            return {
-                "checkpoint": "CP2",
-                "status": "WARN",
-                "message": "Phase 6 data not found. Run --extract on P6 markdown first.",
-                "details": {"hint": "python phase_data.py --extract P6-RISK-VALIDATION.md --phase 6"},
-            }
-
-        vr_mapping = extract_vr_mapping_from_phase_data(p6_data)
-
-    # Find VRs without threat_refs
-    empty_vrs = [vr for vr, refs in vr_mapping.items() if not refs]
-
-    if not vr_mapping:
-        return {
-            "checkpoint": "CP2",
-            "status": "WARN",
-            "message": "No ValidatedRisk entries found",
-            "details": {"vr_count": 0},
-        }
-
-    if empty_vrs:
-        return {
-            "checkpoint": "CP2",
-            "status": "FAIL",
-            "message": f"{len(empty_vrs)} VRs missing threat_refs: {empty_vrs}",
-            "details": {"empty_vrs": empty_vrs, "total_vrs": len(vr_mapping)},
-        }
-
-    return {
-        "checkpoint": "CP2",
-        "status": "PASS",
-        "message": f"All {len(vr_mapping)} VRs have threat_refs",
-        "details": {"vr_count": len(vr_mapping)},
-    }
-
-
-def validate_cp3_report_conservation(project_root: str) -> Dict:
-    """
-    CP3: Validate P6 VR count equals each report's VR count.
-
-    Args:
-        project_root: Project root directory
-
-    Returns:
-        Dict with checkpoint, status (PASS/FAIL/WARN), details, message
-    """
-    report_dir = Path(project_root) / "Risk_Assessment_Report"
-
-    # Get P6 VR IDs (try phase_data first, then markdown)
-    p6_data = load_phase_data(6, project_root)
-
-    if p6_data:
-        p6_vr_ids = extract_vr_ids_from_phase_data(p6_data)
-    else:
-        # Fallback to markdown
-        p6_file = None
-        for f in report_dir.glob('**/*.md'):
-            name = f.name.upper()
-            if 'P6' in name or 'RISK-VALIDATION' in name:
-                p6_file = f
-                break
-
-        if not p6_file:
-            return {
-                "checkpoint": "CP3",
-                "status": "WARN",
-                "message": "P6 data/file not found",
-                "details": {"report_dir": str(report_dir)},
-            }
-
-        p6_content = p6_file.read_text(encoding='utf-8')
-        p6_vr_ids = extract_vr_ids_from_markdown(p6_content)
-
-    p6_vr_count = len(p6_vr_ids)
-
-    # Extract VR counts from all four final reports
-    report_counts = {}
-
-    for report_name in FINAL_REPORTS:
-        report_info = {
-            'file': None,
-            'vr_ids': [],
-            'count': 0,
-            'found': False
-        }
-
-        # Search for report file (case-insensitive, with project prefix)
-        for f in report_dir.glob('**/*.md'):
-            if report_name.upper() in f.name.upper():
-                report_info['file'] = str(f)
-                report_info['found'] = True
-                try:
-                    content = f.read_text(encoding='utf-8')
-                    matches = _VR_PATTERN.findall(content)
-                    report_info['vr_ids'] = sorted(list(set(matches)))
-                    report_info['count'] = len(report_info['vr_ids'])
-                except Exception as e:
-                    report_info['error'] = str(e)
-                break
-
-        report_counts[report_name] = report_info
-
-    # Analyze discrepancies
-    discrepancies = []
-    missing_reports = []
-
-    for report_name, info in report_counts.items():
-        if not info['found']:
-            missing_reports.append(report_name)
-            continue
-
-        if info['count'] != p6_vr_count:
-            # Find which VRs are missing or extra
-            p6_set = set(p6_vr_ids)
-            report_set = set(info['vr_ids'])
-            missing_in_report = p6_set - report_set
-            extra_in_report = report_set - p6_set
-
-            discrepancies.append({
-                'report': report_name,
-                'expected': p6_vr_count,
-                'actual': info['count'],
-                'missing': list(missing_in_report)[:5] if missing_in_report else [],
-                'extra': list(extra_in_report)[:5] if extra_in_report else []
-            })
-
-    details = {
-        'p6_vr_count': p6_vr_count,
-        'p6_vr_ids': p6_vr_ids[:10] if len(p6_vr_ids) > 10 else p6_vr_ids,
-        'reports_checked': len(FINAL_REPORTS),
-        'reports_found': len(FINAL_REPORTS) - len(missing_reports),
-        'per_report_counts': {
-            name: info['count'] for name, info in report_counts.items() if info['found']
-        }
-    }
-
-    if missing_reports:
-        details['missing_reports'] = missing_reports
-
-    if discrepancies:
-        details['discrepancies'] = discrepancies
-
-    # Determine status
-    if not p6_vr_ids:
-        return {
-            "checkpoint": "CP3",
-            "status": "WARN",
-            "message": "No VR IDs found in P6 - skipping CP3 validation",
-            "details": details,
-        }
-
-    if missing_reports and len(missing_reports) == len(FINAL_REPORTS):
-        return {
-            "checkpoint": "CP3",
-            "status": "WARN",
-            "message": "No final reports found - skipping CP3 validation",
-            "details": details,
-        }
-
-    if discrepancies:
-        mismatch_reports = [d['report'] for d in discrepancies]
-        return {
-            "checkpoint": "CP3",
-            "status": "FAIL",
-            "message": f"CP3 FAIL: VR count mismatch in {mismatch_reports}. P6 has {p6_vr_count} VRs.",
-            "details": details,
-        }
-
-    if missing_reports:
-        return {
-            "checkpoint": "CP3",
-            "status": "WARN",
-            "message": f"CP3 PARTIAL: {len(FINAL_REPORTS) - len(missing_reports)} reports match, but missing: {missing_reports}",
-            "details": details,
-        }
-
-    return {
-        "checkpoint": "CP3",
-        "status": "PASS",
-        "message": f"CP3 PASS: All {len(FINAL_REPORTS)} reports have {p6_vr_count} VRs matching P6",
-        "details": details,
-    }
-
-
-def validate_id_formats_in_phase(phase: int, project_root: str) -> Dict:
+def validate_id_formats_in_phase(
+    phase: int,
+    project_root: str,
+    session_id: Optional[str] = None
+) -> Dict:
     """
     Validate ID formats in a specific phase.
 
@@ -3978,19 +3571,30 @@ def validate_id_formats_in_phase(phase: int, project_root: str) -> Dict:
     Args:
         phase: Phase number (5 or 6 typically)
         project_root: Project root directory
+        session_id: Optional session ID
 
     Returns:
         Dict with status (PASS/FAIL), details, and issues found
     """
     report_dir = Path(project_root) / "Risk_Assessment_Report"
 
-    # Try to read markdown file for this phase
-    phase_file = None
-    for f in report_dir.glob('**/*.md'):
-        name = f.name.upper()
-        if f'P{phase}' in name:
-            phase_file = f
-            break
+    # Try auto-detection (prefers session_dir first) and fallback to Risk_Assessment_Report glob
+    phase_file = _auto_detect_markdown_file(phase, project_root, session_id=session_id)
+    if not phase_file and not report_dir.is_symlink():
+        for f in report_dir.glob('**/*.md'):
+            if f.is_symlink() or any(part.lower() in (".phase_working", "detailed", "archive", "archives") for part in f.parts):
+                continue
+            name = f.name.upper()
+            if f'P{phase}' in name:
+                phase_file = f
+                break
+    if phase_file and phase_file.is_symlink():
+        return {
+            "validation": "id_formats",
+            "phase": phase,
+            "status": "ERROR",
+            "message": f"Symlink phase file rejected: {phase_file}",
+        }
 
     if not phase_file:
         return {
@@ -4044,13 +3648,18 @@ def validate_id_formats_in_phase(phase: int, project_root: str) -> Dict:
     }
 
 
-def validate_all_checkpoints(project_root: str, markdown_mode: bool = False) -> Dict:
+def validate_all_checkpoints(
+    project_root: str,
+    markdown_mode: bool = False,
+    session_id: Optional[str] = None
+) -> Dict:
     """
     Execute all checkpoint validations (CP1 + CP2 + CP3).
 
     Args:
         project_root: Project root directory
         markdown_mode: If True, use markdown parsing mode for CP1/CP2
+        session_id: Optional session ID
 
     Returns:
         Dict with overall_status, individual checkpoint results, summary
@@ -4063,9 +3672,9 @@ def validate_all_checkpoints(project_root: str, markdown_mode: bool = False) -> 
     }
 
     # Run all checkpoints
-    cp1_result = validate_cp1_threat_conservation(project_root, markdown_mode)
-    cp2_result = validate_cp2_vr_threat_refs(project_root, markdown_mode)
-    cp3_result = validate_cp3_report_conservation(project_root)
+    cp1_result = validate_cp1_threat_conservation(project_root, markdown_mode, session_id=session_id)
+    cp2_result = validate_cp2_vr_threat_refs(project_root, markdown_mode, session_id=session_id)
+    cp3_result = validate_cp3_report_conservation(project_root, session_id=session_id, markdown_mode=markdown_mode)
 
     results["checkpoints"]["cp1"] = cp1_result
     results["checkpoints"]["cp2"] = cp2_result
@@ -4094,7 +3703,7 @@ def validate_all_checkpoints(project_root: str, markdown_mode: bool = False) -> 
     return results
 
 
-def validate_workflow_complete(project_root: str) -> Dict:
+def validate_workflow_complete(project_root: str, session_id: Optional[str] = None) -> Dict:
     """
     Validate complete workflow data integrity.
 
@@ -4107,6 +3716,7 @@ def validate_workflow_complete(project_root: str) -> Dict:
 
     Args:
         project_root: Project root directory
+        session_id: Optional session ID
 
     Returns:
         Dict with overall workflow validation status
@@ -4123,33 +3733,30 @@ def validate_workflow_complete(project_root: str) -> Dict:
 
     # Check phase extraction status
     for phase in range(1, 9):
-        phase_data = load_phase_data(phase, project_root)
+        phase_data = load_phase_data(phase, project_root, session_id=session_id)
         results["phases"][phase] = {
             "extracted": phase_data is not None,
-            "has_blocks": bool(phase_data.get("blocks")) if phase_data else False,
+            "has_blocks": bool(_unwrap_blocks(phase_data)) if phase_data else False,
         }
 
         if not phase_data and phase <= 7:  # P8 is report generation
             results["blockers"].append(f"Phase {phase} data not extracted")
 
-    # Phase-specific validations
-    if results["phases"].get(1, {}).get("extracted"):
-        p1_val = validate_p1_checklist(project_root)
-        results["phase_validations"]["p1_checklist"] = p1_val.get("status", "error")
-        if p1_val.get("status") == "blocking":
-            results["blockers"].append("P1 checklist validation failed")
-
-    if results["phases"].get(2, {}).get("extracted"):
-        p2_val = validate_p2_l1_coverage(project_root)
-        results["phase_validations"]["p2_l1_coverage"] = p2_val.get("status", "error")
-        if p2_val.get("status") == "blocking":
-            results["blockers"].append("P2 L1 coverage validation failed")
+    # Phase-specific validations across P1..P7
+    val_key_map = {1: "p1_checklist", 2: "p2_l1_coverage"}
+    for phase in range(1, 8):
+        if results["phases"].get(phase, {}).get("extracted"):
+            p_val = validate_phase(phase, project_root, session_id=session_id)
+            p_status = p_val.get("status", "error")
+            results["phase_validations"][val_key_map.get(phase, f"phase{phase}")] = p_status
+            if p_status in ("blocking", "error"):
+                results["blockers"].append(f"Phase {phase} validation failed: {p_val.get('message', p_status)}")
 
     # Checkpoint validations
     if results["phases"].get(5, {}).get("extracted") and results["phases"].get(6, {}).get("extracted"):
-        cp1 = validate_cp1_threat_conservation(project_root)
-        cp2 = validate_cp2_vr_threat_refs(project_root)
-        cp3 = validate_cp3_report_conservation(project_root)
+        cp1 = validate_cp1_threat_conservation(project_root, session_id=session_id)
+        cp2 = validate_cp2_vr_threat_refs(project_root, session_id=session_id)
+        cp3 = validate_cp3_report_conservation(project_root, session_id=session_id)
 
         results["checkpoints"] = {
             "cp1": cp1["status"],
@@ -4162,12 +3769,12 @@ def validate_workflow_complete(project_root: str) -> Dict:
         if cp2["status"] == "FAIL":
             results["blockers"].append(f"CP2 failed: {cp2['message']}")
         if cp3["status"] == "FAIL":
-            results["warnings"].append(f"CP3 failed: {cp3['message']}")  # CP3 is warning-level
+            results["blockers"].append(f"CP3 failed: {cp3['message']}")
 
     # ID format validations
     for phase in [5, 6]:
         if results["phases"].get(phase, {}).get("extracted"):
-            id_val = validate_id_formats_in_phase(phase, project_root)
+            id_val = validate_id_formats_in_phase(phase, project_root, session_id=session_id)
             results["id_validations"][f"phase{phase}"] = id_val["status"]
             if id_val["status"] == "FAIL":
                 results["warnings"].append(f"Phase {phase} ID format issues: {id_val['message']}")
@@ -4249,7 +3856,7 @@ def verify_p4_coverage(project_root: str, session_id: Optional[str] = None) -> D
             return result
 
         # Extract P1 modules
-        p1_blocks = p1_data.get("blocks", {})
+        p1_blocks = _unwrap_blocks(p1_data)
         module_inventory = p1_blocks.get("module_inventory", {})
         modules = module_inventory.get("modules", [])
         if isinstance(modules, dict):
@@ -4263,23 +3870,31 @@ def verify_p4_coverage(project_root: str, session_id: Optional[str] = None) -> D
                     p1_module_ids.add(mod_id)
 
         # Extract P2 data flows
-        p2_blocks = p2_data.get("blocks", {})
+        p2_blocks = _unwrap_blocks(p2_data)
         dfd_elements = p2_blocks.get("dfd_elements", {})
         data_flows_block = p2_blocks.get("data_flows", {})
 
         p2_dataflow_ids = set()
 
-        # From dfd_elements
-        elements = dfd_elements.get("elements", [])
-        if isinstance(elements, list):
-            for elem in elements:
-                if isinstance(elem, dict) and elem.get("type") == "DataFlow":
-                    df_id = elem.get("id", "")
-                    if df_id:
-                        p2_dataflow_ids.add(df_id)
+        # From dfd_elements (both generic elements[] and category-keyed data_flows[])
+        if isinstance(dfd_elements, dict):
+            elements = dfd_elements.get("elements", [])
+            if isinstance(elements, list):
+                for elem in elements:
+                    if isinstance(elem, dict) and elem.get("type") == "DataFlow":
+                        df_id = elem.get("id", "")
+                        if df_id:
+                            p2_dataflow_ids.add(df_id)
+            cat_flows = dfd_elements.get("data_flows", [])
+            if isinstance(cat_flows, list):
+                for flow in cat_flows:
+                    if isinstance(flow, dict):
+                        df_id = flow.get("id", "")
+                        if df_id:
+                            p2_dataflow_ids.add(df_id)
 
         # From data_flows block
-        flows = data_flows_block.get("flows", [])
+        flows = data_flows_block if isinstance(data_flows_block, list) else data_flows_block.get("flows", [])
         if isinstance(flows, list):
             for flow in flows:
                 if isinstance(flow, dict):
@@ -4288,9 +3903,9 @@ def verify_p4_coverage(project_root: str, session_id: Optional[str] = None) -> D
                         p2_dataflow_ids.add(df_id)
 
         # Extract P4 security gaps and their references
-        p4_blocks = p4_data.get("blocks", {})
+        p4_blocks = _unwrap_blocks(p4_data)
         security_gaps = p4_blocks.get("security_gaps", {})
-        gaps = security_gaps.get("gaps", [])
+        gaps = security_gaps if isinstance(security_gaps, list) else security_gaps.get("gaps", [])
         if isinstance(gaps, dict):
             gaps = list(gaps.values())
 
@@ -4328,10 +3943,113 @@ def verify_p4_coverage(project_root: str, session_id: Optional[str] = None) -> D
             elif isinstance(dataflow_refs, str):
                 p4_dataflow_refs.add(dataflow_refs)
 
+            # Check affected_elements for both M-xxx and DF-xxx IDs
+            affected_elements = gap.get("affected_elements", [])
+            if isinstance(affected_elements, str):
+                affected_elements = [affected_elements]
+            if isinstance(affected_elements, list):
+                for ae in affected_elements:
+                    ae_str = str(ae)
+                    for match in re.findall(r'M-\d{3}', ae_str):
+                        p4_module_refs.add(match)
+                    for match in re.findall(r'DF-\d{3}', ae_str):
+                        p4_dataflow_refs.add(match)
+
             # Extract DF-xxx patterns from description or location
             description = gap.get("description", "")
             for match in re.findall(r'DF-\d{3}', str(description) + str(location)):
                 p4_dataflow_refs.add(match)
+
+        # Credit explicit positive module/dataflow assessments from design_matrix and coverage_verification (never unassessed/NA entries!)
+        dm = p4_blocks.get("design_matrix")
+        if isinstance(dm, dict):
+            for dom_entry in dm.values():
+                if _p4_entry_assessment_state(dom_entry) != "assessed":
+                    continue
+                for field_name in ("module_refs", "modules", "assessed_modules", "covered_modules"):
+                    val = dom_entry.get(field_name)
+                    if isinstance(val, list):
+                        for item in val:
+                            p4_module_refs.update(re.findall(r'M-\d{3}', str(item)))
+                    elif isinstance(val, str):
+                        p4_module_refs.update(re.findall(r'M-\d{3}', val))
+                for field_name in ("dataflow_refs", "data_flows", "assessed_flows", "covered_flows"):
+                    val = dom_entry.get(field_name)
+                    if isinstance(val, list):
+                        for item in val:
+                            p4_dataflow_refs.update(re.findall(r'DF-\d{3}', str(item)))
+                    elif isinstance(val, str):
+                        p4_dataflow_refs.update(re.findall(r'DF-\d{3}', val))
+
+        unassessed_mods: Set[str] = set()
+        unassessed_flows: Set[str] = set()
+        cov_verif = p4_blocks.get("coverage_verification")
+        if isinstance(cov_verif, dict):
+            p1_mod_cov = cov_verif.get("p1_modules")
+            if isinstance(p1_mod_cov, dict):
+                unassessed_mods.update(
+                    m for item in (p1_mod_cov.get("unassessed_modules") or [])
+                    for m in re.findall(r'M-\d{3}', str(item))
+                )
+                for key_ok in ("assessed_modules", "covered_modules"):
+                    for item in (p1_mod_cov.get(key_ok) or []):
+                        p4_module_refs.update(re.findall(r'M-\d{3}', str(item)))
+                if (
+                    p1_mod_cov.get("coverage_percentage") == 100
+                    and not unassessed_mods
+                    and p1_mod_cov.get("modules_assessed") == len(p1_module_ids)
+                ):
+                    p4_module_refs.update(p1_module_ids)
+
+            p2_flow_cov = cov_verif.get("p2_flows")
+            if isinstance(p2_flow_cov, dict):
+                unassessed_flows.update(
+                    m for item in (p2_flow_cov.get("unassessed_flows") or [])
+                    for m in re.findall(r'DF-\d{3}', str(item))
+                )
+                for key_ok in ("assessed_flows", "covered_flows"):
+                    for item in (p2_flow_cov.get(key_ok) or []):
+                        p4_dataflow_refs.update(re.findall(r'DF-\d{3}', str(item)))
+                if (
+                    p2_flow_cov.get("coverage_percentage") == 100
+                    and not unassessed_flows
+                    and p2_flow_cov.get("flows_assessed") == len(p2_dataflow_ids)
+                ):
+                    p4_dataflow_refs.update(p2_dataflow_ids)
+
+        # Also read documented domain_coverage_verification.{core_domains,extended_domains}.domain_status.*.coverage_detail
+        # M07: Never credit references from entries marked assessed: false (or UNASSESSED status).
+        dom_cov = p4_blocks.get("domain_coverage_verification")
+        if isinstance(dom_cov, dict):
+            for group_key in ("core_domains", "extended_domains"):
+                group_block = dom_cov.get(group_key)
+                if not isinstance(group_block, dict):
+                    continue
+                dom_status = group_block.get("domain_status")
+                if not isinstance(dom_status, dict):
+                    continue
+                for dom_name, dom_entry in dom_status.items():
+                    if not isinstance(dom_entry, dict):
+                        continue
+                    dom_st = _p4_entry_assessment_state(dom_entry)
+                    if dom_st == "na":
+                        continue
+                    if dom_st == "unassessed":
+                        has_own_decision = ("assessed" in dom_entry) or ("rating" in dom_entry) or ("status" in dom_entry)
+                        dm_entry = dm.get(dom_name) if isinstance(dm, dict) else None
+                        if has_own_decision or _p4_entry_assessment_state(dm_entry) != "assessed":
+                            continue
+                    cov_det = dom_entry.get("coverage_detail")
+                    if not isinstance(cov_det, dict):
+                        continue
+                    for item in (cov_det.get("module_refs") or []):
+                        p4_module_refs.update(re.findall(r'M-\d{3}', str(item)))
+                    for item in (cov_det.get("flow_refs") or cov_det.get("dataflow_refs") or []):
+                        p4_dataflow_refs.update(re.findall(r'DF-\d{3}', str(item)))
+
+        # Apply explicit unassessed exclusions AFTER accumulating all domain coverage blocks (M07)
+        p4_module_refs.difference_update(unassessed_mods)
+        p4_dataflow_refs.difference_update(unassessed_flows)
 
         # Calculate module coverage
         covered_modules = p1_module_ids.intersection(p4_module_refs)
@@ -4455,9 +4173,9 @@ def verify_p5_element_coverage(project_root: str, session_id: Optional[str] = No
             return result
 
         # Extract P2 DFD elements by type
-        p2_blocks = p2_data.get("blocks", {})
+        p2_blocks = _unwrap_blocks(p2_data)
         dfd_elements = p2_blocks.get("dfd_elements", {})
-        elements = dfd_elements.get("elements", [])
+        elements = dfd_elements.get("elements", []) if isinstance(dfd_elements, dict) else []
 
         # Categorize elements by type
         elements_by_type = {
@@ -4472,12 +4190,31 @@ def verify_p5_element_coverage(project_root: str, session_id: Optional[str] = No
                 if isinstance(elem, dict):
                     elem_type = elem.get("type", "unknown")
                     elem_id = elem.get("id", "")
-                    if elem_type in elements_by_type and elem_id:
+                    if elem_type in elements_by_type and elem_id and elem_id not in elements_by_type[elem_type]:
                         elements_by_type[elem_type].append(elem_id)
+
+        # Also support category-keyed dfd_elements dicts (external_interactors, processes, data_stores, data_flows)
+        if isinstance(dfd_elements, dict):
+            cat_map = {
+                "processes": "Process",
+                "data_stores": "DataStore",
+                "data_flows": "DataFlow",
+                "external_interactors": "ExternalInteractor",
+            }
+            for cat_key, target_type in cat_map.items():
+                cat_items = dfd_elements.get(cat_key, [])
+                if isinstance(cat_items, dict):
+                    cat_items = list(cat_items.values())
+                if isinstance(cat_items, list):
+                    for item in cat_items:
+                        if isinstance(item, dict):
+                            eid = item.get("id", "")
+                            if eid and eid not in elements_by_type[target_type]:
+                                elements_by_type[target_type].append(eid)
 
         # Also check data_flows block for additional DF-xxx IDs
         data_flows_block = p2_blocks.get("data_flows", {})
-        flows = data_flows_block.get("flows", [])
+        flows = data_flows_block if isinstance(data_flows_block, list) else data_flows_block.get("flows", [])
         if isinstance(flows, list):
             for flow in flows:
                 if isinstance(flow, dict):
@@ -4486,9 +4223,9 @@ def verify_p5_element_coverage(project_root: str, session_id: Optional[str] = No
                         elements_by_type["DataFlow"].append(df_id)
 
         # Extract P5 threats and map to elements
-        p5_blocks = p5_data.get("blocks", {})
+        p5_blocks = _unwrap_blocks(p5_data)
         threat_inventory = p5_blocks.get("threat_inventory", {})
-        threats = threat_inventory.get("threats", [])
+        threats = threat_inventory if isinstance(threat_inventory, list) else threat_inventory.get("threats", [])
         if isinstance(threats, dict):
             threats = list(threats.values())
 
@@ -4512,13 +4249,7 @@ def verify_p5_element_coverage(project_root: str, session_id: Optional[str] = No
                     stride_letter = parts[1]
                     if stride_letter in STRIDE_CATEGORIES:
                         # Try to extract element ID from threat ID or target_element
-                        elem_id = target_element
-                        if not elem_id and len(parts) >= 4:
-                            # Reconstruct element ID from parts
-                            # T-S-P-001-001 → P-001
-                            elem_type_abbrev = parts[2]
-                            elem_seq = parts[3] if len(parts) > 3 else "001"
-                            elem_id = f"{elem_type_abbrev}-{elem_seq}"
+                        elem_id = target_element or _extract_threat_element_id(threat_id)
 
                         if elem_id:
                             if elem_id not in element_stride_coverage:
@@ -4558,11 +4289,12 @@ def verify_p5_element_coverage(project_root: str, session_id: Optional[str] = No
             for elem_id in type_elements:
                 covered_stride = element_stride_coverage.get(elem_id, set())
 
-                # Also check with ID prefix variations
+                # Exact-ID fallback only across hyphen/compact notation (e.g. P-001 <-> P001)
                 if not covered_stride:
-                    for key in element_stride_coverage:
-                        if key.startswith(id_prefix) or elem_id in key:
-                            covered_stride = element_stride_coverage[key]
+                    compact_elem = elem_id.replace("-", "")
+                    for key, val in element_stride_coverage.items():
+                        if key.replace("-", "") == compact_elem:
+                            covered_stride = val
                             break
 
                 stride_coverage_map[elem_id] = {
@@ -4692,7 +4424,7 @@ def verify_p6_findings_coverage(project_root: str, session_id: Optional[str] = N
             return result
 
         # Extract P6 validated risks and their references
-        p6_blocks = p6_data.get("blocks", {})
+        p6_blocks = _unwrap_blocks(p6_data)
         validated_risks = p6_blocks.get("validated_risks", {})
         # Primary key: risk_details; fallback: risks (for compatibility)
         risks = validated_risks.get("risk_details", [])
@@ -4707,64 +4439,99 @@ def verify_p6_findings_coverage(project_root: str, session_id: Optional[str] = N
         p6_finding_refs = set()  # General finding refs (F-Px-xxx)
         p6_element_refs = set()
 
+        def _extract_ref_strs(raw_refs, vr_id_label: str, field_name: str) -> Set[str]:
+            out: Set[str] = set()
+            items = [raw_refs] if isinstance(raw_refs, str) else (raw_refs if isinstance(raw_refs, list) else ([] if raw_refs is None else [raw_refs]))
+            for it in items:
+                if isinstance(it, str):
+                    s = it.strip()
+                    if s:
+                        out.add(s)
+                elif isinstance(it, dict):
+                    s = str(it.get("id") or it.get("threat_id") or it.get("gap_id") or it.get("finding_id") or "").strip()
+                    if s:
+                        out.add(s)
+                    else:
+                        result["blockers"].append(f"Malformed {field_name} dict entry in {vr_id_label}: missing ID")
+                else:
+                    result["blockers"].append(f"Malformed {field_name} entry in {vr_id_label}: unsupported {type(it).__name__}")
+            return out
+
         for risk in risks:
             if not isinstance(risk, dict):
                 continue
+            vr_label = str(risk.get("id") or risk.get("vr_id") or "VR")
 
             # Threat references
-            threat_refs = risk.get("threat_refs", risk.get("threats", []))
-            if isinstance(threat_refs, list):
-                p6_threat_refs.update(threat_refs)
-            elif isinstance(threat_refs, str):
-                p6_threat_refs.add(threat_refs)
+            p6_threat_refs.update(_extract_ref_strs(risk.get("threat_refs", risk.get("threats", [])), vr_label, "threat_refs"))
 
             # Gap references
-            gap_refs = risk.get("gap_refs", risk.get("gaps", []))
-            if isinstance(gap_refs, list):
-                p6_gap_refs.update(gap_refs)
-            elif isinstance(gap_refs, str):
-                p6_gap_refs.add(gap_refs)
+            p6_gap_refs.update(_extract_ref_strs(risk.get("gap_refs", risk.get("gaps", [])), vr_label, "gap_refs"))
 
             # Finding references
-            finding_refs = risk.get("finding_refs", risk.get("findings", []))
-            if isinstance(finding_refs, list):
-                p6_finding_refs.update(finding_refs)
-            elif isinstance(finding_refs, str):
-                p6_finding_refs.add(finding_refs)
+            p6_finding_refs.update(_extract_ref_strs(risk.get("finding_refs", risk.get("findings", [])), vr_label, "finding_refs"))
 
             # Element references
-            element_refs = risk.get("element_refs", [])
-            if isinstance(element_refs, list):
-                p6_element_refs.update(element_refs)
+            p6_element_refs.update(_extract_ref_strs(risk.get("element_refs", []), vr_label, "element_refs"))
 
-        # Extract excluded findings from P6 (support both key names)
-        excluded = validated_risks.get("excluded_findings", [])
-        if not excluded:
-            excluded = validated_risks.get("excluded_threats", [])
-        if isinstance(excluded, list):
-            for item in excluded:
-                if isinstance(item, dict):
-                    result["excluded_findings"].append(item)
-                    # Also add to threat refs for count conservation
-                    threat_id = item.get("threat_id", item.get("id", ""))
-                    if threat_id:
-                        p6_threat_refs.add(threat_id)
-                elif isinstance(item, str):
-                    result["excluded_findings"].append({"id": item})
-                    p6_threat_refs.add(item)
+        # Extract excluded findings across all keys (union of excluded_threats, excluded_findings, threat_disposition.excluded)
+        excluded_threats, excluded_ids, excluded_items = extract_excluded_sets_from_p6(validated_risks)
+        result["excluded_findings"].extend(excluded_items)
+        p6_threat_refs.update(excluded_threats)
 
-        excluded_ids = set()
-        for item in result["excluded_findings"]:
-            if isinstance(item, dict):
-                excluded_ids.add(item.get("id", item.get("threat_id", "")))
-            elif isinstance(item, str):
-                excluded_ids.add(item)
+        # Check P1-P3 architectural/dataflow/boundary findings coverage (F-P1-*, F-P2-*, F-P3-*)
+        def _extract_phase_finding_ids(phase_obj: Optional[Dict], prefix: str, block_names: Tuple[str, ...]) -> Set[str]:
+            found_ids: Set[str] = set()
+            if not phase_obj:
+                return found_ids
+            blks = _unwrap_blocks(phase_obj)
+            for bname in block_names:
+                bval = blks.get(bname)
+                candidates = []
+                if isinstance(bval, list):
+                    candidates = bval
+                elif isinstance(bval, dict):
+                    candidates = bval.get("findings", [])
+                    if isinstance(candidates, dict):
+                        candidates = list(candidates.values())
+                if isinstance(candidates, list):
+                    for item in candidates:
+                        if isinstance(item, dict):
+                            fid = str(item.get("id", item.get("finding_id", "")) or "").strip()
+                            if fid.startswith(prefix):
+                                found_ids.add(fid)
+                        elif isinstance(item, str) and item.strip().startswith(prefix):
+                            found_ids.add(item.strip())
+            return found_ids
+
+        for p_num, p_obj, cov_key, bnames in (
+            (1, p1_data, "p1_findings_coverage", ("architecture_findings", "findings", "security_findings")),
+            (2, p2_data, "p2_findings_coverage", ("dataflow_findings", "architecture_findings", "findings", "security_findings")),
+            (3, p3_data, "p3_findings_coverage", ("boundary_findings", "architecture_findings", "findings", "security_findings")),
+        ):
+            if p_obj:
+                expected_fids = _extract_phase_finding_ids(p_obj, f"F-P{p_num}-", bnames)
+                covered_fids = expected_fids.intersection(p6_finding_refs | excluded_ids)
+                uncovered_fids = sorted(expected_fids - covered_fids)
+                f_pct = len(covered_fids) / len(expected_fids) * 100 if expected_fids else 100.0
+                result[cov_key] = {
+                    "total_findings": len(expected_fids),
+                    "findings_in_vr_refs": len(expected_fids.intersection(p6_finding_refs)),
+                    "findings_excluded": len(expected_fids.intersection(excluded_ids)),
+                    "coverage_percentage": round(f_pct, 2),
+                    "uncovered_findings": uncovered_fids,
+                    "status": "PASS" if f_pct >= 100 else "FAIL",
+                }
+                if uncovered_fids:
+                    result["blockers"].append(
+                        f"Uncovered P{p_num} findings ({len(uncovered_fids)}): {uncovered_fids[:10]}"
+                    )
 
         # Check P4 gap coverage
         if p4_data:
-            p4_blocks = p4_data.get("blocks", {})
+            p4_blocks = _unwrap_blocks(p4_data)
             security_gaps = p4_blocks.get("security_gaps", {})
-            gaps = security_gaps.get("gaps", [])
+            gaps = security_gaps if isinstance(security_gaps, list) else security_gaps.get("gaps", [])
             if isinstance(gaps, dict):
                 gaps = list(gaps.values())
 
@@ -4775,63 +4542,83 @@ def verify_p6_findings_coverage(project_root: str, session_id: Optional[str] = N
                     if gap_id:
                         p4_gap_ids.add(gap_id)
 
-            covered_gaps = p4_gap_ids.intersection(p6_gap_refs.union(excluded_ids))
-            uncovered_gaps = p4_gap_ids - p6_gap_refs - excluded_ids
+            # Aggregate GAP-* from both explicit gap_refs and finding_refs (F-12, AR-102)
+            finding_gap_refs = {str(r) for r in p6_finding_refs if str(r).startswith("GAP-")}
+            all_p6_gap_refs = p6_gap_refs | finding_gap_refs
+            covered_gaps = p4_gap_ids.intersection(all_p6_gap_refs.union(excluded_ids))
+            uncovered_gaps = p4_gap_ids - all_p6_gap_refs - excluded_ids
             gap_coverage_pct = (
                 len(covered_gaps) / len(p4_gap_ids) * 100 if p4_gap_ids else 100.0
             )
 
             result["p4_gaps_coverage"] = {
                 "total_gaps": len(p4_gap_ids),
-                "gaps_in_vr_refs": len(p4_gap_ids.intersection(p6_gap_refs)),
+                "gaps_in_vr_refs": len(p4_gap_ids.intersection(all_p6_gap_refs)),
                 "gaps_excluded": len(p4_gap_ids.intersection(excluded_ids)),
                 "coverage_percentage": round(gap_coverage_pct, 2),
                 "uncovered_gaps": sorted(list(uncovered_gaps)),
                 "status": "PASS" if gap_coverage_pct >= 100 else "FAIL",
             }
+            if uncovered_gaps:
+                result["blockers"].append(
+                    f"Uncovered P4 security gaps ({len(uncovered_gaps)}): {sorted(list(uncovered_gaps))[:10]}"
+                )
 
         # Check P5 threat coverage (with count conservation)
         if p5_data:
             p5_total, p5_threats = extract_threat_ids_from_phase_data(p5_data)
 
-            # Get counts by status from P6
-            verified_count = 0
-            theoretical_count = 0
-            pending_count = 0
+            # Get deduplicated threat_ref sets by status from P6 (disjoint priority: verified > theoretical > pending > excluded)
+            verified_threats = set()
+            theoretical_threats = set()
+            pending_threats = set()
 
             for risk in risks:
                 if isinstance(risk, dict):
-                    # Support both top-level and nested validation status
+                    # Support both top-level and nested validation status (legacy fallback to pending if omitted)
                     status = risk.get("validation_status", "")
                     if not status:
                         validation = risk.get("validation", {})
                         if isinstance(validation, dict):
                             status = validation.get("status", "")
-                    status = status.lower() if status else ""
+                    status = status.lower() if status else "pending"
 
-                    threat_refs = risk.get("threat_refs", [])
-                    if isinstance(threat_refs, list):
-                        ref_count = len(threat_refs)
-                    else:
-                        ref_count = 1 if threat_refs else 0
+                    ref_set = _extract_ref_strs(
+                        risk.get("threat_refs") or risk.get("threat_ref") or risk.get("source_threats", []),
+                        str(risk.get("id") or risk.get("vr_id") or "VR"),
+                        "threat_refs",
+                    )
 
                     if status in ["verified", "confirmed", "exploitable"]:
-                        verified_count += ref_count
+                        verified_threats.update(ref_set)
                     elif status in ["theoretical", "potential", "possible"]:
-                        theoretical_count += ref_count
-                    elif status in ["pending", "needs_investigation"]:
-                        pending_count += ref_count
+                        theoretical_threats.update(ref_set)
+                    else:
+                        pending_threats.update(ref_set)
 
-            excluded_threat_count = len([
-                e for e in result["excluded_findings"]
-                if isinstance(e, dict) and (
-                    e.get("source_phase") == "P5" or
-                    str(e.get("id", e.get("threat_id", ""))).startswith("T-")
-                )
-            ])
+            # Check active & excluded intersection BEFORE subtraction (F-12, AR-102)
+            active_threats = verified_threats | theoretical_threats | pending_threats
+            active_excluded_overlap = sorted(active_threats & excluded_threats)
 
-            total_accounted = verified_count + theoretical_count + pending_count + excluded_threat_count
-            conservation_check = (total_accounted == p5_total) if p5_total > 0 else True
+            theoretical_only = theoretical_threats - verified_threats
+            pending_only = pending_threats - verified_threats - theoretical_only
+            excluded_only = excluded_threats - verified_threats - theoretical_only - pending_only
+
+            verified_count = len(verified_threats)
+            theoretical_count = len(theoretical_only)
+            pending_count = len(pending_only)
+            excluded_threat_count = len(excluded_only)
+
+            p5_set = set(p5_threats)
+            accounted_set = verified_threats | theoretical_only | pending_only | excluded_only
+            missing_threats = sorted(p5_set - accounted_set)
+            unknown_threats = sorted(accounted_set - p5_set)
+            total_accounted = len(accounted_set)
+            conservation_check = (
+                not active_excluded_overlap
+                and (accounted_set == p5_set)
+                and (total_accounted == p5_total)
+            )
 
             result["p5_threats_coverage"] = {
                 "total_threats": p5_total,
@@ -4839,10 +4626,14 @@ def verify_p6_findings_coverage(project_root: str, session_id: Optional[str] = N
                 "theoretical": theoretical_count,
                 "pending": pending_count,
                 "excluded": excluded_threat_count,
+                "p6_excluded": len(excluded_threats),
+                "active_excluded_overlap": active_excluded_overlap,
                 "total_accounted": total_accounted,
+                "missing_threats": missing_threats,
+                "unknown_threats": unknown_threats,
                 "conservation_formula": f"{verified_count} + {theoretical_count} + {pending_count} + {excluded_threat_count} = {total_accounted}",
                 "conservation_check": conservation_check,
-                "coverage_percentage": round(len(p6_threat_refs) / p5_total * 100 if p5_total else 100.0, 2),
+                "coverage_percentage": round(len(p6_threat_refs & p5_set if p5_set else p6_threat_refs) / p5_total * 100 if p5_total else 100.0, 2),
                 "status": "PASS" if conservation_check else "FAIL",
             }
 
@@ -4850,16 +4641,26 @@ def verify_p6_findings_coverage(project_root: str, session_id: Optional[str] = N
                 "p5_total": p5_total,
                 "p6_accounted": total_accounted,
                 "formula_valid": conservation_check,
+                "active_excluded_overlap": active_excluded_overlap,
                 "delta": total_accounted - p5_total,
+                "missing_threats": missing_threats,
+                "unknown_threats": unknown_threats,
             }
 
-            if not conservation_check:
+            if active_excluded_overlap:
                 result["blockers"].append(
-                    f"Count conservation failed: P5={p5_total}, accounted={total_accounted}, delta={total_accounted - p5_total}"
+                    f"Active/excluded disposition conflict ({len(active_excluded_overlap)}): {active_excluded_overlap[:10]}"
+                )
+            if not conservation_check and not active_excluded_overlap:
+                result["blockers"].append(
+                    f"Count conservation failed: P5={p5_total}, accounted={total_accounted}, missing={len(missing_threats)}, unknown={len(unknown_threats)}"
                 )
 
-        # Calculate overall coverage
+        # Calculate overall coverage across all populated P1-P5 buckets
         coverage_values = []
+        for key in ("p1_findings_coverage", "p2_findings_coverage", "p3_findings_coverage"):
+            if key in result and isinstance(result[key], dict) and result[key].get("total_findings", 0) > 0:
+                coverage_values.append(result[key].get("coverage_percentage", 0))
         for key in ["p4_gaps_coverage", "p5_threats_coverage"]:
             if key in result and isinstance(result[key], dict):
                 pct = result[key].get("coverage_percentage", 0)
@@ -4944,9 +4745,9 @@ def verify_p8_attack_coverage(project_root: str, session_id: Optional[str] = Non
             return result
 
         # Extract P6 attack paths
-        p6_blocks = p6_data.get("blocks", {})
+        p6_blocks = _unwrap_blocks(p6_data)
         attack_paths_block = p6_blocks.get("attack_paths", {})
-        attack_paths = attack_paths_block.get("paths", [])
+        attack_paths = attack_paths_block if isinstance(attack_paths_block, list) else attack_paths_block.get("paths", [])
         if isinstance(attack_paths, dict):
             attack_paths = list(attack_paths.values())
 
@@ -4959,7 +4760,7 @@ def verify_p8_attack_coverage(project_root: str, session_id: Optional[str] = Non
 
         # Extract P6 attack chains
         attack_chains_block = p6_blocks.get("attack_chains", {})
-        attack_chains = attack_chains_block.get("chains", [])
+        attack_chains = attack_chains_block if isinstance(attack_chains_block, list) else attack_chains_block.get("chains", [])
         if isinstance(attack_chains, dict):
             attack_chains = list(attack_chains.values())
 
@@ -4972,28 +4773,37 @@ def verify_p8_attack_coverage(project_root: str, session_id: Optional[str] = Non
 
         # Extract P6 validated risks (for VR → TC mapping)
         validated_risks = p6_blocks.get("validated_risks", {})
-        risks = validated_risks.get("risk_details", validated_risks.get("risks", []))
+        risks = validated_risks.get("risk_details", validated_risks.get("risks", [])) if isinstance(validated_risks, dict) else validated_risks
         if isinstance(risks, dict):
             risks = list(risks.values())
 
         p6_vr_ids = set()
+        high_critical_vr_ids = set()
         for risk in risks:
             if isinstance(risk, dict):
-                vr_id = risk.get("id", "")
+                vr_id = risk.get("id") or risk.get("vr_id") or risk.get("risk_id", "")
                 if vr_id:
                     p6_vr_ids.add(vr_id)
+                    sev = str(
+                        risk.get("severity")
+                        or risk.get("risk_level")
+                        or risk.get("cvss_severity")
+                        or ""
+                    ).strip().upper()
+                    prio = str(risk.get("priority", "") or "").strip().upper()
+                    if sev in ("CRITICAL", "HIGH") or prio in ("P0", "P1"):
+                        high_critical_vr_ids.add(vr_id)
 
         # Extract P8 test cases and their attack path mappings
-        p8_blocks = p8_data.get("blocks", {})
+        p8_blocks = _unwrap_blocks(p8_data)
 
-        # Try multiple potential block names for test cases
-        test_plan = p8_blocks.get("penetration_test_plan", {})
-        if not test_plan:
-            test_plan = p8_blocks.get("test_cases", {})
-        if not test_plan:
-            test_plan = p8_blocks.get("attack_path_coverage", {})
+        # Support both shipped attack_path_coverage and penetration_test_plan blocks
+        test_plan = p8_blocks.get("attack_path_coverage") or p8_blocks.get("penetration_test_plan") or p8_blocks.get("test_cases") or {}
+        if isinstance(test_plan, dict) and isinstance(p8_blocks.get("penetration_test_plan"), dict):
+            if test_plan is p8_blocks.get("attack_path_coverage") and "test_cases" not in test_plan:
+                test_plan = {**p8_blocks["penetration_test_plan"], **test_plan}
 
-        test_cases = test_plan.get("test_cases", [])
+        test_cases = test_plan if isinstance(test_plan, list) else test_plan.get("test_cases", [])
         if isinstance(test_cases, dict):
             test_cases = list(test_cases.values())
 
@@ -5002,60 +4812,110 @@ def verify_p8_attack_coverage(project_root: str, session_id: Optional[str] = Non
         chain_scenario_mapping = {}  # AC-xxx → scenario description
         vr_test_mapping = {}  # VR-xxx → [TC-xxx, ...]
         deferred_paths = []
+        deferred_path_ids = set()
 
         for tc in test_cases:
             if not isinstance(tc, dict):
                 continue
 
-            tc_id = tc.get("id", tc.get("test_case_id", ""))
+            tc_id = str(tc.get("id") or tc.get("test_case_id") or "").strip()
+            # H11: Require non-empty test-case identifier; reference-only empty records do not grant coverage
+            if not tc_id:
+                continue
 
             # Map to attack paths
-            attack_path_refs = tc.get("attack_path", tc.get("attack_path_refs", []))
+            attack_path_refs = tc.get("attack_path") or tc.get("attack_path_refs") or tc.get("target_ref") or []
             if isinstance(attack_path_refs, str):
                 attack_path_refs = [attack_path_refs]
             for ap_ref in attack_path_refs:
                 if ap_ref:
-                    if ap_ref not in path_test_mapping:
-                        path_test_mapping[ap_ref] = []
-                    if tc_id:
-                        path_test_mapping[ap_ref].append(tc_id)
+                    path_test_mapping.setdefault(ap_ref, []).append(tc_id)
 
             # Map to risks
-            risk_refs = tc.get("risk", tc.get("risk_refs", tc.get("vr_refs", [])))
+            risk_refs = tc.get("risk") or tc.get("risk_ref") or tc.get("risk_refs") or tc.get("vr_refs") or []
             if isinstance(risk_refs, str):
                 risk_refs = [risk_refs]
             for vr_ref in risk_refs:
                 if vr_ref:
-                    if vr_ref not in vr_test_mapping:
-                        vr_test_mapping[vr_ref] = []
-                    if tc_id:
-                        vr_test_mapping[vr_ref].append(tc_id)
+                    vr_test_mapping.setdefault(vr_ref, []).append(tc_id)
 
         # Check for deferred paths in P8
-        deferred_section = test_plan.get("deferred_paths", [])
+        deferred_section = test_plan.get("deferred_paths", []) if isinstance(test_plan, dict) else []
         if isinstance(deferred_section, list):
             for item in deferred_section:
                 if isinstance(item, dict):
-                    deferred_paths.append(item)
                     path_id = item.get("path_id", "")
-                    if path_id:
-                        path_test_mapping[path_id] = ["DEFERRED"]
+                    reason = item.get("reason", "")
+                    if path_id and isinstance(reason, str) and reason.strip():
+                        deferred_paths.append(item)
+                        deferred_path_ids.add(path_id)
+                        path_test_mapping.setdefault(path_id, ["DEFERRED"])
 
-        # Check attack chain scenarios
-        chain_scenarios = test_plan.get("attack_chain_scenarios", test_plan.get("scenarios", []))
+        # Read nested mappings in test_plan AND shipped attack_paths / attack_chains / validated_risks subsections
+        if isinstance(test_plan, dict):
+            nested_ap = test_plan.get("attack_paths") if isinstance(test_plan.get("attack_paths"), dict) else {}
+            ap_map = test_plan.get("attack_path_mapping") or nested_ap.get("path_test_mapping") or {}
+            if isinstance(ap_map, dict):
+                for ap_id, tcs in ap_map.items():
+                    if ap_id and tcs:
+                        path_test_mapping.setdefault(ap_id, [])
+                        if isinstance(tcs, list):
+                            path_test_mapping[ap_id].extend([str(t) for t in tcs if t])
+                        elif isinstance(tcs, str):
+                            path_test_mapping[ap_id].append(tcs)
+            elif isinstance(ap_map, list):
+                for item in ap_map:
+                    if isinstance(item, dict):
+                        ap_id = item.get("path_id") or item.get("attack_path", "")
+                        tcs = item.get("test_cases") or item.get("tc_ids") or []
+                        if ap_id and tcs:
+                            path_test_mapping.setdefault(ap_id, []).extend(tcs if isinstance(tcs, list) else [tcs])
+
+            nested_deferred = nested_ap.get("deferred_paths", []) if isinstance(nested_ap, dict) else []
+            if isinstance(nested_deferred, list):
+                for item in nested_deferred:
+                    if isinstance(item, dict):
+                        path_id = item.get("path_id", "")
+                        reason = item.get("reason", "")
+                        if path_id and isinstance(reason, str) and reason.strip():
+                            deferred_paths.append(item)
+                            deferred_path_ids.add(path_id)
+                            path_test_mapping.setdefault(path_id, ["DEFERRED"])
+
+            nested_vr = test_plan.get("validated_risks") if isinstance(test_plan.get("validated_risks"), dict) else {}
+            vr_map = test_plan.get("risk_test_mapping") or nested_vr.get("risk_test_mapping") or {}
+            if isinstance(vr_map, dict):
+                for vr_id, tcs in vr_map.items():
+                    if vr_id and tcs:
+                        vr_test_mapping.setdefault(vr_id, []).extend(tcs if isinstance(tcs, list) else [tcs])
+
+        # Check attack chain scenarios (support both top-level and shipped attack_chains.chain_scenario_mapping)
+        nested_ac = test_plan.get("attack_chains") if isinstance(test_plan, dict) and isinstance(test_plan.get("attack_chains"), dict) else {}
+        chain_scenarios = (
+            (test_plan.get("attack_chain_scenarios") or test_plan.get("scenarios") or test_plan.get("attack_chain_mapping") or nested_ac.get("chain_scenario_mapping") or [])
+            if isinstance(test_plan, dict) else []
+        )
         if isinstance(chain_scenarios, dict):
-            chain_scenario_mapping = chain_scenarios
+            for chain_id, desc in chain_scenarios.items():
+                desc_text = desc.get("description", desc.get("scenario", "")) if isinstance(desc, dict) else desc
+                if chain_id and isinstance(desc_text, str) and desc_text.strip():
+                    chain_scenario_mapping[chain_id] = desc_text.strip()
         elif isinstance(chain_scenarios, list):
             for scenario in chain_scenarios:
                 if isinstance(scenario, dict):
                     chain_id = scenario.get("chain_id", scenario.get("attack_chain", ""))
                     description = scenario.get("description", scenario.get("scenario", ""))
-                    if chain_id:
-                        chain_scenario_mapping[chain_id] = description
+                    if chain_id and isinstance(description, str) and description.strip():
+                        chain_scenario_mapping[chain_id] = description.strip()
 
-        # Calculate attack path coverage
-        covered_paths = set(path_test_mapping.keys()).intersection(p6_attack_path_ids)
-        uncovered_paths = p6_attack_path_ids - set(path_test_mapping.keys())
+        # Calculate attack path coverage (distinguish real test cases vs documented deferrals & reject empty lists)
+        tested_path_ids = {
+            ap_id for ap_id, tcs in path_test_mapping.items()
+            if any(str(tc).strip() and str(tc).strip().upper() != "DEFERRED" for tc in (tcs or []))
+        }
+        covered_paths = tested_path_ids.intersection(p6_attack_path_ids)
+        deferred_covered = (deferred_path_ids & p6_attack_path_ids) - covered_paths
+        uncovered_paths = p6_attack_path_ids - covered_paths - deferred_covered
         path_coverage_pct = (
             len(covered_paths) / len(p6_attack_path_ids) * 100
             if p6_attack_path_ids else 100.0
@@ -5086,8 +4946,12 @@ def verify_p8_attack_coverage(project_root: str, session_id: Optional[str] = Non
             "uncovered_chains": sorted(list(uncovered_chains)),
         }
 
-        # Calculate VR coverage
-        covered_vrs = set(vr_test_mapping.keys()).intersection(p6_vr_ids)
+        # Calculate VR coverage (reject empty VR->TC lists)
+        tested_vr_ids = {
+            vr_id for vr_id, tcs in vr_test_mapping.items()
+            if any(str(tc).strip() and str(tc).strip().upper() != "DEFERRED" for tc in (tcs or []))
+        }
+        covered_vrs = tested_vr_ids.intersection(p6_vr_ids)
         vr_coverage_pct = (
             len(covered_vrs) / len(p6_vr_ids) * 100
             if p6_vr_ids else 100.0
@@ -5104,22 +4968,38 @@ def verify_p8_attack_coverage(project_root: str, session_id: Optional[str] = Non
         overall_pct = (path_coverage_pct + chain_coverage_pct + vr_coverage_pct) / 3
         result["overall_coverage_percentage"] = round(overall_pct, 2)
 
-        # Determine status
+        # Determine status (P8-REPORT-GENERATION.md §Test Coverage Rules):
+        # - Every non-deferred AP-xxx must have test coverage (deferred allowed with WARNING)
+        # - Every AC-xxx must have a test scenario (BLOCKING)
+        # - Every Critical/High VR-xxx must have test coverage (BLOCKING; Medium/Low = WARNING)
         if uncovered_paths:
+            result["blockers"].append(
+                f"{len(uncovered_paths)} non-deferred P6 attack paths have no test cases: {sorted(uncovered_paths)[:5]}"
+            )
+        if deferred_covered:
             result["warnings"].append(
-                f"{len(uncovered_paths)} P6 attack paths have no test cases"
+                f"{len(deferred_covered)} P6 attack paths deferred ({round(path_coverage_pct, 1)}% tested)"
             )
         if uncovered_chains:
-            result["warnings"].append(
+            result["blockers"].append(
                 f"{len(uncovered_chains)} P6 attack chains have no test scenarios"
             )
 
-        # Critical/High VRs without tests are blockers
-        critical_vrs_untested = [vr for vr in p6_vr_ids - covered_vrs]
-        if critical_vrs_untested:
-            result["warnings"].append(
-                f"{len(critical_vrs_untested)} P6 validated risks have no test cases"
+        high_critical_untested = sorted(high_critical_vr_ids - covered_vrs)
+        if high_critical_untested:
+            result["blockers"].append(
+                f"{len(high_critical_untested)} CRITICAL/HIGH P6 validated risks have no test cases: {high_critical_untested[:5]}"
             )
+        other_vrs_untested = sorted(p6_vr_ids - covered_vrs - set(high_critical_untested))
+        if other_vrs_untested:
+            if not covered_vrs and p6_vr_ids and not high_critical_untested:
+                result["blockers"].append(
+                    f"0/{len(p6_vr_ids)} P6 validated risks have test cases"
+                )
+            else:
+                result["warnings"].append(
+                    f"{len(other_vrs_untested)} P6 validated risks have no test cases"
+                )
 
         if result["blockers"]:
             result["status"] = "FAIL"
@@ -5268,31 +5148,48 @@ def _auto_detect_markdown_file(phase: int, project_root: str, session_id: Option
 
     # Directories to search in priority order
     search_dirs = []
+    try:
+        phase_working = _safe_working_root(project_root)
+    except ValueError:
+        return None
+    if report_dir.is_symlink():
+        return None
 
-    # 1. Session directory
+    # 1. Session reports/ and session directory (strict containment against traversal/symlinks)
+    resolved_session_dir = None
     if session_id:
-        session_dir = get_phase_working_dir(project_root) / session_id
-        if session_dir.exists():
-            search_dirs.append(session_dir)
+        try:
+            candidate = _safe_session_dir(project_root, session_id)
+            if candidate.exists():
+                resolved_session_dir = candidate
+        except ValueError:
+            return None
+        if resolved_session_dir is None:
+            return None
     else:
-        current_session_dir = get_current_session_dir(project_root)
-        if current_session_dir:
-            search_dirs.append(current_session_dir)
+        resolved_session_dir = get_current_session_dir(project_root)
 
-    # 2. Report directory
-    if report_dir.exists():
-        search_dirs.append(report_dir)
+    if resolved_session_dir is not None:
+        try:
+            session_reports = _safe_subdir(resolved_session_dir, "reports")
+            if session_reports.exists():
+                search_dirs.append(session_reports)
+        except ValueError:
+            return None
+        search_dirs.append(resolved_session_dir)
 
-    # 3. Phase working directory (legacy)
-    phase_working = get_phase_working_dir(project_root)
-    if phase_working.exists():
-        search_dirs.append(phase_working)
+    # 2. Unqualified report directory / legacy working dir (only when no explicit session_id was requested)
+    if not session_id:
+        if report_dir.exists():
+            search_dirs.append(report_dir)
+        if phase_working.exists():
+            search_dirs.append(phase_working)
 
     # Search for file
     for search_dir in search_dirs:
         # Try P{N}-*.md pattern first
         for pattern in phase_patterns:
-            matches = list(search_dir.glob(pattern))
+            matches = [m for m in search_dir.glob(pattern) if not m.is_symlink()]
             if matches:
                 # Return most recently modified
                 return max(matches, key=lambda p: p.stat().st_mtime)
@@ -5301,6 +5198,8 @@ def _auto_detect_markdown_file(phase: int, project_root: str, session_id: Option
         name_patterns = phase_name_patterns.get(phase, [])
         for name_pattern in name_patterns:
             for f in search_dir.glob("*.md"):
+                if f.is_symlink():
+                    continue
                 if name_pattern.upper() in f.name.upper():
                     return f
 
@@ -5321,7 +5220,7 @@ def _generate_phase_summary(phase: int, phase_data: Dict) -> Dict:
     if not phase_data:
         return {"error": "No phase data available"}
 
-    blocks = phase_data.get("blocks", {})
+    blocks = _unwrap_blocks(phase_data)
     summary = {
         "phase": phase,
         "extracted_at": phase_data.get("extracted_at"),
@@ -5517,6 +5416,8 @@ def phase_end_protocol(
         result["error"] = f"Invalid phase number: {phase}. Must be 1-8."
         return result
 
+    explicit_session_id = session_id is not None
+
     # Determine session ID if not provided (MUST run before FSM check - F1 fix)
     if not session_id:
         current_session_dir = get_current_session_dir(project_root)
@@ -5525,30 +5426,143 @@ def phase_end_protocol(
 
     result["session_id"] = session_id
 
-    # FSM enforcement: verify precondition (方案A - v3.1.0)
-    # Ensures phases execute in order: P(N) requires P(N-1) completed
-    if phase > 1 and session_id:
-        session = load_session(project_root, session_id)
-        if session:
-            phases_completed = session.get("phases_completed", [])
-            required_phase = phase - 1
-            if required_phase not in phases_completed:
-                result["overall_status"] = "error"
-                result["error"] = f"FSM violation: Phase {phase} requires Phase {required_phase} to be completed first"
-                result["hint"] = f"Complete Phase {required_phase} before proceeding to Phase {phase}"
-                return result
+    # Verify session existence unconditionally (H05: prevent persistence bypass when no active session exists)
+    pre_session = load_session(project_root, session_id)
+    if not pre_session:
+        result["overall_status"] = "error"
+        result["session_updated"] = False
+        result["next_phase"] = None
+        result["error"] = f"Session not found: {session_id}" if explicit_session_id else "No active session found. Run --init first."
+        result["hint"] = "Run --init or provide a valid --session-id"
+        return result
 
-    # Step 1: Find markdown file
+    # FSM enforcement: verify precondition (方案A - v3.1.0 + H04 full sequential)
+    if phase > 1 and pre_session:
+        phases_completed = set(pre_session.get("phases_completed", []))
+        required_phases = set(PHASE_DEPENDENCIES.get(phase, {}).get("requires", [])) | set(range(1, phase))
+        missing_prereqs = [p for p in sorted(required_phases) if p not in phases_completed]
+        if missing_prereqs:
+            result["overall_status"] = "error"
+            result["session_updated"] = False
+            result["error"] = f"FSM violation: Phase {phase} requires Phase(s) {missing_prereqs} to be completed first"
+            result["hint"] = f"Complete Phase(s) {missing_prereqs} before proceeding to Phase {phase}"
+            return result
+
+    def _snapshot_retired_canonical_sha(extracted_path: Path) -> Optional[str]:
+        """Read SHA-256 of any retired canonical phase file alongside extracted_path without unlinking yet."""
+        data_dir_inv = extracted_path.parent
+        canon_cand = data_dir_inv / PHASE_FILE_NAMES.get(phase, f"phase{phase}.yaml")
+        if not canon_cand.exists() and phase == 2:
+            agg_cand = data_dir_inv / "P2_final_aggregated.yaml"
+            if agg_cand.exists():
+                canon_cand = agg_cand
+        if canon_cand.exists() and not canon_cand.is_symlink():
+            try:
+                return hashlib.sha256(_safe_read_bytes(canon_cand)).hexdigest()
+            except (OSError, ValueError):
+                return None
+        return None
+
+    def _revoke_phase_replay_if_prior(
+        invalidate_extracted_path: Optional[Path] = None,
+    ) -> bool:
+        invalidate_option_c = invalidate_extracted_path is not None
+        retired_canonical_sha256 = (
+            _snapshot_retired_canonical_sha(invalidate_extracted_path)
+            if invalidate_extracted_path is not None
+            else None
+        )
+        had_prior = (
+            any(p >= phase for p in (pre_session.get("phases_completed") or []))
+            or int(pre_session.get("current_phase", 1) or 1) > phase
+            or pre_session.get("status") in ("completed", "p8_completed_p8r_pending")
+        )
+        if not had_prior and not invalidate_option_c:
+            return False
+
+        def _revoke_fn(fresh_sess: Dict[str, Any]) -> Dict[str, Any]:
+            ext_st = dict(fresh_sess.get("extraction_status", {}) or {})
+            rev_upd: Dict[str, Any] = {"extraction_status": ext_st}
+            if had_prior:
+                cur_completed = list(fresh_sess.get("phases_completed", []))
+                new_completed = [p for p in cur_completed if p < phase]
+                cur_cursor = int(fresh_sess.get("current_phase", phase) or phase)
+                for q in range(phase, 9):
+                    if f"phase{q}" in ext_st and isinstance(ext_st[f"phase{q}"], dict):
+                        ext_st[f"phase{q}"] = dict(ext_st[f"phase{q}"], phase_end_completed=False)
+                rev_upd["phases_completed"] = new_completed
+                rev_upd["current_phase"] = min(cur_cursor, phase)
+                if fresh_sess.get("status") in ("completed", "p8_completed_p8r_pending"):
+                    rev_upd["status"] = "in_progress"
+                    rev_upd["ended_at"] = None
+            if invalidate_option_c:
+                cur_p_meta = ext_st.get(f"phase{phase}") if isinstance(ext_st.get(f"phase{phase}"), dict) else {}
+                retired_sha = retired_canonical_sha256
+                if retired_sha is None:
+                    retired_sha = cur_p_meta.get("canonical_sha256_at_extract")
+                ext_st[f"phase{phase}"] = {
+                    **cur_p_meta,
+                    "extracted": False,
+                    "active_source": "invalidated",
+                    "retired_canonical_sha256": retired_sha,
+                    "phase_end_completed": False,
+                }
+            return rev_upd
+
+        # H04/H06: Commit durable invalidation state BEFORE unlinking stale extracted artifact
+        rev_res = update_session(project_root, _revoke_fn, session_id)
+        if rev_res.get("status") != "success":
+            return False
+        if had_prior and session_id:
+            _reopen_session_queue_if_managed(
+                project_root, session_id, phase, include_p8r=True, command="--reopen"
+            )
+        if invalidate_extracted_path is not None:
+            if invalidate_extracted_path.exists() and not invalidate_extracted_path.is_symlink():
+                try:
+                    invalidate_extracted_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    print(f"Warning: failed to remove stale extracted artifact {invalidate_extracted_path}: {exc}", file=sys.stderr)
+            _PHASE_DATA_CACHE.clear()
+        return had_prior
+
+    # Step 1: Find markdown file and enforce symlink / root containment (F-19)
     md_path = None
     if markdown_file:
         md_path = Path(markdown_file)
         if not md_path.is_absolute():
-            md_path = Path(project_root) / "Risk_Assessment_Report" / markdown_file
+            root_rel = Path(project_root) / markdown_file
+            report_rel = Path(project_root) / "Risk_Assessment_Report" / markdown_file
+            md_path = root_rel if root_rel.exists() else report_rel
     else:
         md_path = _auto_detect_markdown_file(phase, project_root, session_id)
 
+    if md_path is not None and md_path.exists():
+        try:
+            _assert_safe_path(md_path, allowed_root=Path(project_root))
+        except ValueError as exc:
+            result["overall_status"] = "error"
+            result["session_updated"] = _revoke_phase_replay_if_prior(invalidate_extracted_path=None)
+            result["next_phase"] = None
+            result["error"] = f"Unsafe markdown path rejected for phase {phase}: {exc}"
+            return result
+
     if not md_path or not md_path.exists():
+        # H04/H06: Missing report on replay revokes >=phase and invalidates stale extracted YAML without resurrecting retired canonical
+        inv_path: Optional[Path] = None
+        try:
+            miss_res_path, miss_res_kind = _resolve_phase_data_path(phase, project_root, session_id=session_id)
+            lingering_ext = get_phase_data_dir(project_root, session_id) / f"phase{phase}.yaml"
+        except ValueError:
+            miss_res_path, miss_res_kind, lingering_ext = None, None, None
+        pre_ext_active = ((pre_session.get("extraction_status") or {}).get(f"phase{phase}") or {}).get("active_source")
+        if miss_res_kind == "extracted" and miss_res_path is not None:
+            inv_path = miss_res_path
+        elif pre_ext_active == "invalidated" and lingering_ext is not None and lingering_ext.exists():
+            inv_path = lingering_ext
         result["overall_status"] = "error"
+        result["session_updated"] = _revoke_phase_replay_if_prior(invalidate_extracted_path=inv_path)
+        result["next_phase"] = None
         result["error"] = f"Markdown file not found for phase {phase}"
         result["hint"] = f"Expected file pattern: P{phase}-*.md in Risk_Assessment_Report/"
         if markdown_file:
@@ -5557,35 +5571,77 @@ def phase_end_protocol(
 
     result["source_file"] = str(md_path)
 
-    # Step 2: Extract YAML blocks
-    extraction_result = extract_from_markdown(
-        str(md_path),
-        phase,
-        project_root,
-        session_id=session_id,
-        mark_complete=False  # M9 fix: defer completion until after validation
-    )
+    # Step 2: Resolve authoritative YAML via shared _resolve_phase_data_path (H06 parity);
+    # re-extract Option-C markdown whenever raw bytes of source Markdown changed since extraction (H04)
+    resolved_path, resolved_source_kind = _resolve_phase_data_path(phase, project_root, session_id=session_id)
+    reextract_option_c = False
+    existing_yaml = None
+    if resolved_path is not None and resolved_source_kind in ("canonical", "extracted", "legacy"):
+        existing_yaml = load_phase_data(phase, project_root, session_id=session_id)
+        if resolved_source_kind == "extracted" and not md_path.is_symlink():
+            curr_md_bytes = _safe_read_bytes(md_path, allowed_root=Path(project_root), max_bytes=MAX_YAML_BYTES)
+            curr_md_sha = hashlib.sha256(curr_md_bytes).hexdigest()
+            stored_sha = existing_yaml.get("source_sha256") if isinstance(existing_yaml, dict) else None
+            if stored_sha is None or curr_md_sha != stored_sha:
+                reextract_option_c = True
+
+    if resolved_path is not None and resolved_source_kind in ("canonical", "extracted", "legacy") and not reextract_option_c:
+        existing_blocks = _unwrap_blocks(existing_yaml)
+        mode_name = "dual_output_primary" if resolved_source_kind == "canonical" else "option_c_existing"
+        extraction_result = {
+            "status": "success",
+            "mode": mode_name,
+            "source_kind": resolved_source_kind,
+            "phase": phase,
+            "blocks_extracted": len(existing_blocks),
+            "blocks": {
+                name: {"count": _count_items(val)}
+                for name, val in existing_blocks.items()
+            },
+            "stored_to": str(resolved_path),
+            "report_file": str(md_path),
+            "session_id": session_id,
+        }
+    else:
+        extraction_result = extract_from_markdown(
+            os.path.abspath(str(md_path)),
+            phase,
+            project_root,
+            session_id=session_id,
+            mark_complete=False  # M9 fix: defer completion until after validation
+        )
+        extraction_result["source_kind"] = "extracted"
 
     result["extraction"] = extraction_result
 
-    if extraction_result.get("error"):
+    no_yaml_blocks = (
+        extraction_result.get("status") == "warning"
+        and extraction_result.get("blocks_extracted", 0) == 0
+    )
+    if extraction_result.get("error") or extraction_result.get("status") == "partial" or no_yaml_blocks:
+        lingering_ext = get_phase_data_dir(project_root, session_id) / f"phase{phase}.yaml"
+        pre_ext_active = ((pre_session.get("extraction_status") or {}).get(f"phase{phase}") or {}).get("active_source")
+        if reextract_option_c and resolved_source_kind == "extracted" and resolved_path is not None:
+            inv_path = resolved_path
+        elif pre_ext_active == "invalidated" and lingering_ext.exists():
+            inv_path = lingering_ext
+        else:
+            inv_path = None
         result["overall_status"] = "error"
-        result["error"] = extraction_result["error"]
+        result["session_updated"] = _revoke_phase_replay_if_prior(invalidate_extracted_path=inv_path)
+        result["next_phase"] = None
+        result["error"] = (
+            extraction_result.get("error")
+            or (
+                f"No YAML blocks extracted during phase {phase} replay; stale extracted artifact invalidated"
+                if no_yaml_blocks
+                else f"Malformed YAML block(s) during phase {phase} extraction: {extraction_result.get('errors', [])}"
+            )
+        )
         return result
 
-    if extraction_result.get("status") == "warning" and extraction_result.get("blocks_extracted", 0) == 0:
-        # No YAML blocks found - check if this phase uses tables instead
-        if phase in [3, 4]:
-            # P3/P4 use Markdown tables, not YAML blocks
-            result["extraction"]["note"] = f"Phase {phase} uses Markdown tables, not YAML blocks per WORKFLOW.md"
-            result["extraction"]["status"] = "partial"
-        else:
-            result["overall_status"] = "warning"
-            result["warning"] = "No YAML blocks extracted from markdown file"
-            result["hint"] = "Ensure blocks use ```yaml:{block_name} format"
-
     # Step 3: Validate phase completion
-    validation_result = validate_phase(phase, project_root)
+    validation_result = validate_phase(phase, project_root, session_id=session_id)
     result["validation"] = validation_result
 
     # Determine validation status
@@ -5596,70 +5652,241 @@ def phase_end_protocol(
     summary = _generate_phase_summary(phase, phase_data)
     result["summary"] = summary
 
-    # Step 5: Update session state (M9 fix: only mark complete if validation passed)
-    session = load_session(project_root, session_id)
-    if session:
-        # Update phases_completed — gate on validation status
-        phases_completed = session.get("phases_completed", [])
-        if validation_status not in ("blocking", "error"):
-            if phase not in phases_completed:
-                phases_completed.append(phase)
-                phases_completed.sort()
+    # Step 5: Atomic locked read-modify-write of session state (M9 fix: gate on validation; H04 cascade; H13 inside lock)
+    new_payload_sha = _compute_canonical_payload_sha256(phase_data)
+    meta_state: Dict[str, Any] = {
+        "phase_end_completed": False,
+        "meta_action": "update",
+        "p8r_pending": False,
+        "reopen_downstream_from": None,
+        "reopen_inclusive_from": None,
+        "reopen_p8r_only": False,
+    }
 
-        # Update current_phase to next phase
-        next_phase_num = phase + 1 if phase < 8 else 8
+    is_extraction_warning = (extraction_result.get("status") == "warning")
 
-        updates = {
+    def _compute_session_updates(fresh_session: Dict[str, Any]) -> Dict[str, Any]:
+        phases_completed = list(fresh_session.get("phases_completed", []))
+        if phase > 1:
+            req_in_lock = set(PHASE_DEPENDENCIES.get(phase, {}).get("requires", [])) | set(range(1, phase))
+            missing_in_lock = [p for p in sorted(req_in_lock) if p not in set(phases_completed)]
+            if missing_in_lock:
+                raise ValueError(f"FSM violation under lock: Phase {phase} requires {missing_in_lock}")
+        existing_cursor = int(fresh_session.get("current_phase", phase) or phase)
+        current_phase_cursor = existing_cursor
+        phase_end_completed = False
+        revoked_downstream = False
+
+        ext_status = dict(fresh_session.get("extraction_status", {}) or {})
+        prev_ext = ext_status.get(f"phase{phase}") if isinstance(ext_status.get(f"phase{phase}"), dict) else {}
+        prev_accepted_sha = prev_ext.get("accepted_payload_sha256")
+        had_downstream_completed = any(int(p) > phase for p in phases_completed)
+        if prev_accepted_sha is not None:
+            payload_changed = (new_payload_sha != prev_accepted_sha)
+        else:
+            payload_changed = (phase in phases_completed and had_downstream_completed)
+
+        if validation_status not in ("blocking", "error") and validation_status != "warning" and not is_extraction_warning:
+            phase_end_completed = True
+            target_next = phase + 1 if phase < 8 else 8
+            if payload_changed:
+                # Changed valid replay: keep phase complete, revoke strictly downstream (> phase)
+                kept = sorted({p for p in phases_completed if int(p) < phase} | {phase})
+                phases_completed = kept
+                for q in range(phase + 1, 9):
+                    if f"phase{q}" in ext_status and isinstance(ext_status[f"phase{q}"], dict):
+                        ext_status[f"phase{q}"] = dict(ext_status[f"phase{q}"], phase_end_completed=False)
+                current_phase_cursor = target_next
+                if phase < 8:
+                    meta_state["reopen_downstream_from"] = phase + 1
+                    revoked_downstream = True
+            else:
+                if phase not in phases_completed:
+                    phases_completed.append(phase)
+                    phases_completed.sort()
+                current_phase_cursor = max(existing_cursor, target_next)
+        else:
+            # H04: Failed revalidation revokes failed phase AND all downstream phases derived from it
+            new_completed = [p for p in phases_completed if p < phase]
+            revoked_downstream = (new_completed != phases_completed) or (existing_cursor > phase)
+            phases_completed = new_completed
+            current_phase_cursor = min(existing_cursor, phase)
+            if revoked_downstream or fresh_session.get("status") in ("completed", "p8_completed_p8r_pending"):
+                meta_state["reopen_inclusive_from"] = phase
+
+        ext_entry: Dict[str, Any] = {
+            "extracted": True,
+            "entities": extraction_result.get("blocks_extracted", 0),
+            "blocks": list(extraction_result.get("blocks", {}).keys()),
+            "phase_end_completed": phase_end_completed,
+        }
+        if phase_end_completed:
+            ext_entry["accepted_payload_sha256"] = new_payload_sha
+        elif prev_accepted_sha is not None:
+            ext_entry["accepted_payload_sha256"] = prev_accepted_sha
+
+        if extraction_result.get("source_kind") == "canonical" or extraction_result.get("mode") == "dual_output_primary":
+            ext_entry["active_source"] = "canonical"
+        elif extraction_result.get("source_kind") == "extracted" or (isinstance(prev_ext, dict) and prev_ext.get("active_source") == "extracted"):
+            ext_entry["active_source"] = "extracted"
+            if isinstance(prev_ext, dict) and "canonical_sha256_at_extract" in prev_ext:
+                ext_entry["canonical_sha256_at_extract"] = prev_ext.get("canonical_sha256_at_extract")
+            else:
+                d_dir = get_phase_data_dir(project_root, session_id)
+                c_file = d_dir / PHASE_FILE_NAMES.get(phase, f"phase{phase}.yaml")
+                if not c_file.exists() and phase == 2:
+                    a_file = d_dir / "P2_final_aggregated.yaml"
+                    if a_file.exists():
+                        c_file = a_file
+                ext_entry["canonical_sha256_at_extract"] = (
+                    hashlib.sha256(_safe_read_bytes(c_file)).hexdigest()
+                    if (c_file.exists() and not c_file.is_symlink()) else None
+                )
+        ext_status[f"phase{phase}"] = ext_entry
+        if not phase_end_completed:
+            for q in range(phase + 1, 9):
+                if f"phase{q}" in ext_status and isinstance(ext_status[f"phase{q}"], dict):
+                    ext_status[f"phase{q}"] = dict(ext_status[f"phase{q}"], phase_end_completed=False)
+
+        # H13: Inspect T-09 INSIDE the exclusive session/meta lock rather than pre-transaction (fail closed on corrupt queue)
+        p8r_pending_in_lock = False
+        p8r_exists_in_queue = False
+        if phase == 8 and phase_end_completed and session_id:
+            tq_path = _safe_session_dir(project_root, session_id) / "task_queue.yaml"
+            if tq_path.is_symlink():
+                raise ValueError(f"Symlink task_queue.yaml rejected: {tq_path}")
+            if tq_path.exists():
+                tq_data = _safe_load_yaml_unique(tq_path) or {}
+                raw_tasks = tq_data.get("tasks", {})
+                task_items = list(raw_tasks.values()) if isinstance(raw_tasks, dict) else (raw_tasks if isinstance(raw_tasks, list) else [])
+                for tid_key, task_item in (raw_tasks.items() if isinstance(raw_tasks, dict) else enumerate(task_items)):
+                    if isinstance(task_item, dict) and (str(tid_key) == "T-09" or task_item.get("id") == "T-09" or task_item.get("task_id") == "T-09"):
+                        p8r_exists_in_queue = True
+                        t09_st = str(task_item.get("status", "")).lower()
+                        if payload_changed or t09_st not in ("completed", "done"):
+                            p8r_pending_in_lock = True
+                        break
+            if fresh_session.get("status") == "completed" and not payload_changed and not p8r_pending_in_lock:
+                p8r_pending_in_lock = False
+            elif payload_changed and p8r_exists_in_queue:
+                meta_state["reopen_p8r_only"] = True
+
+        updates: Dict[str, Any] = {
             "phases_completed": phases_completed,
-            "current_phase": next_phase_num,
+            "current_phase": current_phase_cursor,
             "last_phase_end_protocol": {
                 "phase": phase,
                 "executed_at": result["executed_at"],
                 "status": validation_status,
             },
+            "extraction_status": ext_status,
         }
+        if phase == 8 and phase_end_completed:
+            if p8r_pending_in_lock:
+                updates["status"] = "p8_completed_p8r_pending"
+                updates["ended_at"] = None
+                meta_state["meta_action"] = "complete_pending_p8r"
+            else:
+                updates["status"] = "completed"
+                meta_state["meta_action"] = "complete"
+        else:
+            if (not phase_end_completed or payload_changed) and fresh_session.get("status") in ("completed", "p8_completed_p8r_pending") and (revoked_downstream or phase <= 8):
+                updates["status"] = "in_progress"
+                updates["ended_at"] = None
+            meta_state["meta_action"] = "update"
 
-        # Also update extraction_status
-        if "extraction_status" not in session:
-            session["extraction_status"] = {}
+        meta_state["p8r_pending"] = p8r_pending_in_lock
+        meta_state["phase_end_completed"] = phase_end_completed
+        meta_state["current_phase"] = current_phase_cursor
+        meta_state["phases_completed"] = phases_completed
+        meta_state["project_name"] = fresh_session.get("project_name", "")
+        return updates
 
-        session["extraction_status"][f"phase{phase}"] = {
-            "extracted": True,
-            "entities": extraction_result.get("blocks_extracted", 0),
-            "blocks": list(extraction_result.get("blocks", {}).keys()),
-            "phase_end_completed": True,
-        }
-        updates["extraction_status"] = session["extraction_status"]
-
-        update_result = update_session(project_root, updates, session_id)
-        result["session_updated"] = update_result.get("status") == "success"
-
-        # Also update session meta for multi-version sessions
+    session = load_session(project_root, session_id)
+    if session:
+        prior_sess_snapshot = None
+        prior_meta_snapshot = None
+        sess_snap_file = None
+        meta_snap_file = None
         if session_id:
-            _update_session_meta(
-                project_root,
-                session_id,
-                session.get("project_name", ""),
-                "update",
-                current_phase=next_phase_num,
-                phases_completed=phases_completed
-            )
+            try:
+                sdir_snap = _safe_session_dir(project_root, session_id)
+                sess_snap_file = sdir_snap / "_session.yaml"
+                meta_snap_file = get_phase_working_dir(project_root) / "_session_meta.yaml"
+                if sess_snap_file.exists() and not sess_snap_file.is_symlink():
+                    prior_sess_snapshot = _safe_read_bytes(sess_snap_file)
+                if meta_snap_file.exists() and not meta_snap_file.is_symlink():
+                    prior_meta_snapshot = _safe_read_bytes(meta_snap_file)
+            except (OSError, ValueError):
+                prior_sess_snapshot = None
+                prior_meta_snapshot = None
 
-    # Step 6: Prepare next phase info
+        update_result = update_session(project_root, _compute_session_updates, session_id)
+        if update_result.get("status") != "success":
+            result["session_updated"] = False
+            result["next_phase"] = None
+            result["overall_status"] = "error"
+            result["error"] = update_result.get("error", "Failed to update session state")
+            return result
+        try:
+            if meta_state.get("reopen_inclusive_from") is not None:
+                _reopen_session_queue_if_managed(
+                    project_root, session_id, int(meta_state["reopen_inclusive_from"]), include_p8r=True, command="--reopen", strict=True
+                )
+            elif meta_state.get("reopen_downstream_from") is not None:
+                _reopen_session_queue_if_managed(
+                    project_root, session_id, int(meta_state["reopen_downstream_from"]), include_p8r=True, command="--reopen", strict=True
+                )
+            elif meta_state.get("reopen_p8r_only"):
+                _reopen_session_queue_if_managed(
+                    project_root, session_id, 8, only_p8r=True, command="--reopen", strict=True
+                )
+        except Exception as q_exc:
+            if prior_sess_snapshot is not None and sess_snap_file is not None and not sess_snap_file.is_symlink():
+                meta_lctx = _file_lock(meta_snap_file) if meta_snap_file is not None else contextlib.nullcontext()
+                with meta_lctx:
+                    with _file_lock(sess_snap_file):
+                        prev_s = safe_load_yaml_bounded(prior_sess_snapshot.decode("utf-8"))
+                        _atomic_dump_yaml(sess_snap_file, prev_s, sort_keys=False)
+                        if prior_meta_snapshot is not None and meta_snap_file is not None and not meta_snap_file.is_symlink():
+                            prev_m = safe_load_yaml_bounded(prior_meta_snapshot.decode("utf-8"))
+                            _save_session_meta(project_root, prev_m)
+            result["session_updated"] = False
+            result["next_phase"] = None
+            result["overall_status"] = "error"
+            result["error"] = f"Failed to reconcile TESM queue during phase replay: {q_exc}"
+            return result
+        result["session_updated"] = True
+    else:
+        result["session_updated"] = False
+        result["next_phase"] = None
+        result["overall_status"] = "error"
+        result["error"] = f"Session not found during update: {session_id or 'legacy'}"
+        return result
+
+    # Step 6: Prepare next phase info (suppress when blocking or error)
     next_phase_num = phase + 1 if phase < 8 else None
 
-    if next_phase_num:
+    if validation_status in ("blocking", "error", "warning") or is_extraction_warning:
+        result["next_phase"] = None
+    elif next_phase_num:
         next_phase_deps = PHASE_DEPENDENCIES.get(next_phase_num, {})
+        sid_flag = f" --session-id {shlex.quote(str(session_id))}" if session_id else ""
+        query_part = next_phase_deps.get('query', '--query --phase ' + str(phase) + ' --summary')
         result["next_phase"] = {
             "phase": next_phase_num,
             "depends_on": next_phase_deps.get("requires", []),
             "description": next_phase_deps.get("description", ""),
-            "query_command": f"python scripts/phase_data.py {next_phase_deps.get('query', '--query --phase ' + str(phase) + ' --summary')} --root {project_root}",
+            "query_command": f'python3 "${{CLAUDE_SKILL_DIR}}/scripts/phase_data.py" {query_part} --root {shlex.quote(str(project_root))}{sid_flag}',
         }
     else:
         result["next_phase"] = {
             "phase": None,
-            "message": "Phase 8 is the final phase. Workflow complete!",
+            "message": (
+                "Phase 8 completed; P8R (re-assessment) task T-09 is pending."
+                if meta_state.get("p8r_pending") else
+                "Phase 8 is the final phase. Workflow complete!"
+            ),
         }
 
     # Step 7: Determine overall status
@@ -5720,18 +5947,12 @@ def p2_extract_traversal_tasks(project_root: str, session_id: Optional[str] = No
             result["error"] = f"Data directory not found: {data_dir}"
             return result
 
-        # Read P1 data
-        p1_file = data_dir / "P1_project_context.yaml"
-        if not p1_file.exists():
-            result["error"] = f"P1 data file not found: {p1_file}"
+        # Read P1 data via load_phase_data (supports both Dual-Output P1_project_context.yaml and Option-C phase1.yaml)
+        p1_raw = load_phase_data(1, project_root, session_id=session_id)
+        if not p1_raw:
+            result["error"] = f"P1 data not found in {data_dir}"
             return result
-
-        with open(p1_file, "r", encoding="utf-8") as f:
-            p1_data = yaml.safe_load(f)
-
-        if not p1_data:
-            result["error"] = "P1 data file is empty"
-            return result
+        p1_data = _unwrap_blocks(p1_raw)
 
         # Extract modules and entry points
         modules = p1_data.get("module_inventory", {}).get("modules", [])
@@ -5828,10 +6049,10 @@ def p2_extract_traversal_tasks(project_root: str, session_id: Optional[str] = No
             },
         }
 
-        # Write output file
+        # Write output file atomically under lock
         output_file = data_dir / "P2_traversal_tasks.yaml"
-        with open(output_file, "w", encoding="utf-8") as f:
-            yaml.dump(output_data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+        with _file_lock(output_file):
+            _atomic_dump_yaml(output_file, output_data, sort_keys=False)
 
         result["status"] = "success"
         result["tasks_generated"] = len(traversal_tasks)
@@ -5911,8 +6132,7 @@ def p2_merge_traversal_results(project_root: str, session_id: Optional[str] = No
         deduplication_log = []
 
         for tf in traverse_files:
-            with open(tf, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+            data = _safe_load_yaml_unique(tf)
 
             if not data:
                 continue
@@ -5960,10 +6180,10 @@ def p2_merge_traversal_results(project_root: str, session_id: Optional[str] = No
             },
         }
 
-        # Write output file
+        # Write output file atomically under file lock
         output_file = data_dir / "P2_full_traversal.yaml"
-        with open(output_file, "w", encoding="utf-8") as f:
-            yaml.dump(output_data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+        with _file_lock(output_file):
+            _atomic_dump_yaml(output_file, output_data, sort_keys=False)
 
         result["status"] = "success"
         result["merged_counts"] = output_data["aggregate_metrics"]
@@ -6044,14 +6264,12 @@ def p2_validate_coverage(project_root: str, session_id: Optional[str] = None) ->
             result["error"] = f"Data directory not found: {data_dir}"
             return result
 
-        # Read P1 data for totals
-        p1_file = data_dir / "P1_project_context.yaml"
-        if not p1_file.exists():
-            result["error"] = f"P1 data file not found: {p1_file}"
+        # Read P1 data via load_phase_data (supports both Dual-Output and Option-C)
+        p1_raw = load_phase_data(1, project_root, session_id=session_id)
+        if not p1_raw:
+            result["error"] = f"P1 data not found in {data_dir}"
             return result
-
-        with open(p1_file, "r", encoding="utf-8") as f:
-            p1_data = yaml.safe_load(f)
+        p1_data = _unwrap_blocks(p1_raw)
 
         # Read traversal tasks for expected counts
         tasks_file = data_dir / "P2_traversal_tasks.yaml"
@@ -6059,8 +6277,7 @@ def p2_validate_coverage(project_root: str, session_id: Optional[str] = None) ->
             result["error"] = f"Traversal tasks file not found. Run --p2-extract-tasks first."
             return result
 
-        with open(tasks_file, "r", encoding="utf-8") as f:
-            tasks_data = yaml.safe_load(f)
+        tasks_data = _safe_load_yaml_unique(tasks_file) or {}
 
         # Read merged traversal results
         traversal_file = data_dir / "P2_full_traversal.yaml"
@@ -6068,15 +6285,11 @@ def p2_validate_coverage(project_root: str, session_id: Optional[str] = None) ->
             result["error"] = f"Full traversal file not found. Run --p2-merge-traversal first."
             return result
 
-        with open(traversal_file, "r", encoding="utf-8") as f:
-            traversal_data = yaml.safe_load(f)
+        traversal_data = _safe_load_yaml_unique(traversal_file) or {}
 
         # Also read dfd_elements if exists (from P2.5)
         dfd_file = data_dir / "P2_dfd_elements.yaml"
-        dfd_data = None
-        if dfd_file.exists():
-            with open(dfd_file, "r", encoding="utf-8") as f:
-                dfd_data = yaml.safe_load(f)
+        dfd_data = _safe_load_yaml_unique(dfd_file) if dfd_file.exists() else None
 
         # Calculate coverage metrics
         source_p1 = tasks_data.get("source_p1", {})
@@ -6084,10 +6297,93 @@ def p2_validate_coverage(project_root: str, session_id: Optional[str] = None) ->
         total_entry_points = source_p1.get("total_entry_points", 0)
 
         merged = traversal_data.get("merged_elements", {})
-        traversed_interfaces = len(merged.get("interfaces", []))
-        traversed_data_flows = len(merged.get("data_flows", []))
+        raw_interfaces = [iface for iface in (merged.get("interfaces", []) or []) if isinstance(iface, dict)]
+        traversed_interfaces = len(raw_interfaces)
+        raw_flows = [fl for fl in (merged.get("data_flows", []) or []) if isinstance(fl, dict)]
+        traversed_data_flows = len(raw_flows)
         traversed_call_flows = len(merged.get("call_flows", []))
-        traversed_data_stores = len(merged.get("data_stores", []))
+        raw_stores = merged.get("data_stores", []) or []
+        traversed_data_stores = len(raw_stores)
+        stores_with_access = sum(
+            1 for ds in raw_stores
+            if isinstance(ds, dict) and ds.get("access_patterns")
+        )
+
+        # Build valid interface/entry-point references present on traversed data_flows (H12 per-interface check)
+        # Require non-empty source & destination endpoints and disambiguate shared entry points across interfaces.
+        all_iface_ids = {str(iface.get("id") or "").strip() for iface in raw_interfaces if str(iface.get("id") or "").strip()}
+        ep_iface_counts: Dict[str, int] = {}
+        for iface in raw_interfaces:
+            ep_r = str(iface.get("entry_point_id") or "").strip()
+            if ep_r:
+                ep_iface_counts[ep_r] = ep_iface_counts.get(ep_r, 0) + 1
+
+        flow_explicit_iface_refs: Set[str] = set()
+        flow_unscoped_ep_refs: Set[str] = set()
+        for flow in raw_flows:
+            src_v = str(
+                flow.get("source") or flow.get("source_id") or flow.get("from") or flow.get("from_id") or ""
+            ).strip()
+            dst_v = str(
+                flow.get("destination") or flow.get("destination_id") or flow.get("to") or flow.get("to_id") or ""
+            ).strip()
+            if not src_v or not dst_v:
+                continue
+            if_refs: List[str] = []
+            ep_refs: List[str] = []
+            raw_if = flow.get("interface_id")
+            if raw_if not in (None, ""):
+                if_refs.append(str(raw_if).strip())
+            for item in (flow.get("interface_ids") or [] if isinstance(flow.get("interface_ids"), list) else [flow.get("interface_ids")]):
+                s_val = str(item or "").strip()
+                if s_val:
+                    if_refs.append(s_val)
+            raw_ep = flow.get("entry_point_id")
+            if raw_ep not in (None, ""):
+                ep_s = str(raw_ep).strip()
+                if ep_s in all_iface_ids:
+                    if_refs.append(ep_s)
+                else:
+                    ep_refs.append(ep_s)
+            for item in (flow.get("entry_points") or [] if isinstance(flow.get("entry_points"), list) else [flow.get("entry_points")]):
+                s_val = str(item or "").strip()
+                if not s_val:
+                    continue
+                if s_val in all_iface_ids or s_val.upper().startswith("IF-"):
+                    if_refs.append(s_val)
+                else:
+                    ep_refs.append(s_val)
+
+            iface_scoped = bool(if_refs) or (src_v in all_iface_ids) or (dst_v in all_iface_ids)
+            for ir in if_refs:
+                flow_explicit_iface_refs.add(ir)
+            for er in ep_refs:
+                if not iface_scoped and ep_iface_counts.get(er, 0) <= 1:
+                    flow_unscoped_ep_refs.add(er)
+            flow_explicit_iface_refs.add(src_v)
+            flow_explicit_iface_refs.add(dst_v)
+
+        flow_link_refs = flow_explicit_iface_refs | flow_unscoped_ep_refs
+        interfaces_with_flow = 0
+        uncovered_interfaces = []
+        covered_iface_eps: Set[str] = set()
+        for iface in raw_interfaces:
+            iid = str(iface.get("id", "") or "").strip()
+            ep_ref = str(iface.get("entry_point_id", "") or "").strip()
+            if iid:
+                matched_flow = (iid in flow_explicit_iface_refs) or (bool(ep_ref) and ep_ref in flow_unscoped_ep_refs)
+            else:
+                matched_flow = bool(ep_ref) and (ep_ref in flow_link_refs)
+            if matched_flow:
+                interfaces_with_flow += 1
+                if ep_ref:
+                    covered_iface_eps.add(ep_ref)
+            else:
+                uncovered_interfaces.append({
+                    "id": iid or ep_ref or "<unnamed>",
+                    "entry_point_id": ep_ref,
+                    "path": iface.get("path", ""),
+                })
 
         # Check which tasks were completed
         tasks = tasks_data.get("traversal_tasks", [])
@@ -6133,37 +6429,40 @@ def p2_validate_coverage(project_root: str, session_id: Optional[str] = None) ->
                 "coverage": completed_entry_points / total_entry_points if total_entry_points > 0 else 1.0,
                 "status": "PASS" if completed_entry_points >= total_entry_points else "FAIL",
             },
-            # P2-FIX-03: Interface coverage should compare against total entry points
-            # since each entry point should have at least one data flow traced
+            # P2-FIX-03 & H12: Per-interface/per-EP data_flow traceability (not mere aggregate flow count)
             "interfaces": {
-                "with_data_flow": traversed_interfaces,
-                "total": max(total_entry_points, traversed_interfaces),  # At minimum, discovered count
+                "with_data_flow": interfaces_with_flow,
+                "total": max(total_entry_points, traversed_interfaces, 1 if traversed_data_flows else 0),
                 "coverage": (
-                    traversed_interfaces / total_entry_points
-                    if total_entry_points > 0
-                    else (1.0 if traversed_interfaces > 0 else 0.0)
+                    min(1.0, interfaces_with_flow / max(total_entry_points, traversed_interfaces))
+                    if max(total_entry_points, traversed_interfaces) > 0
+                    else (1.0 if traversed_data_flows > 0 else 0.0)
                 ),
-                "status": "PASS" if traversed_interfaces >= total_entry_points else "FAIL",
+                "status": (
+                    "PASS"
+                    if (
+                        not uncovered_interfaces
+                        and (traversed_interfaces > 0 or total_entry_points == 0)
+                        and (traversed_interfaces == 0 or interfaces_with_flow == traversed_interfaces)
+                        and traversed_data_flows > 0
+                    )
+                    else "FAIL"
+                ),
             },
-            # P2-FIX-03: Data stores coverage - count actual vs discovered
+            # P2-FIX-03: Data stores coverage - require actual access_patterns on discovered stores
             "data_stores": {
-                "with_access_pattern": traversed_data_stores,
-                "total": max(1, traversed_data_stores),  # At minimum 1 expected
-                "coverage": 1.0 if traversed_data_stores > 0 else 0.0,
-                "status": "PASS" if traversed_data_stores > 0 else "FAIL",
+                "with_access_pattern": stores_with_access,
+                "total": max(1, traversed_data_stores),
+                "coverage": (stores_with_access / traversed_data_stores) if traversed_data_stores > 0 else 0.0,
+                "status": "PASS" if (traversed_data_stores > 0 and stores_with_access == traversed_data_stores) else "FAIL",
             },
         }
-
-        # Determine overall status
-        all_pass = all(m["status"] == "PASS" for m in coverage_metrics.values())
-        overall_status = "PASS" if all_pass else "FAIL"
 
         # Check iteration count from existing coverage report
         existing_report = data_dir / "P2_coverage_report.yaml"
         current_iteration = 1
         if existing_report.exists():
-            with open(existing_report, "r", encoding="utf-8") as f:
-                existing = yaml.safe_load(f)
+            existing = _safe_load_yaml_unique(existing_report) or {}
             current_iteration = existing.get("iteration", 0) + 1
 
         max_iterations = 3
@@ -6224,14 +6523,37 @@ def p2_validate_coverage(project_root: str, session_id: Optional[str] = None) ->
                     "module": ep.get("module", ""),
                 })
 
-        # Update coverage metrics with actual counts
-        coverage_metrics["modules"]["analyzed"] = len(covered_module_ids)
-        coverage_metrics["modules"]["coverage"] = len(covered_module_ids) / total_modules if total_modules > 0 else 1.0
-        coverage_metrics["modules"]["status"] = "PASS" if len(covered_module_ids) >= total_modules else "FAIL"
+        # Intersect observed coverage against expected P1 inventories and cap ratio <= 1.0 (H12 fix)
+        expected_mod_ids = {m.get("id", m.get("path", "")) for m in p1_modules if isinstance(m, dict) and m.get("id", m.get("path", ""))}
+        expected_ep_ids = {ep.get("id", "") for ep in p1_entry_points if isinstance(ep, dict) and ep.get("id", "")}
+        matched_mod_ids = covered_module_ids.intersection(expected_mod_ids)
+        matched_ep_ids = covered_ep_ids.intersection(expected_ep_ids)
 
-        coverage_metrics["entry_points"]["analyzed"] = len(covered_ep_ids)
-        coverage_metrics["entry_points"]["coverage"] = len(covered_ep_ids) / total_entry_points if total_entry_points > 0 else 1.0
-        coverage_metrics["entry_points"]["status"] = "PASS" if len(covered_ep_ids) >= total_entry_points else "FAIL"
+        coverage_metrics["modules"]["analyzed"] = len(matched_mod_ids)
+        coverage_metrics["modules"]["coverage"] = min(1.0, len(matched_mod_ids) / len(expected_mod_ids)) if expected_mod_ids else 1.0
+        coverage_metrics["modules"]["status"] = "PASS" if (not uncovered_modules and len(matched_mod_ids) == len(expected_mod_ids)) else "FAIL"
+
+        coverage_metrics["entry_points"]["analyzed"] = len(matched_ep_ids)
+        coverage_metrics["entry_points"]["coverage"] = min(1.0, len(matched_ep_ids) / len(expected_ep_ids)) if expected_ep_ids else 1.0
+        coverage_metrics["entry_points"]["status"] = "PASS" if (not uncovered_entry_points and len(matched_ep_ids) == len(expected_ep_ids)) else "FAIL"
+
+        for _mkey in ("interfaces", "data_stores"):
+            if isinstance(coverage_metrics.get(_mkey), dict) and isinstance(coverage_metrics[_mkey].get("coverage"), (int, float)):
+                coverage_metrics[_mkey]["coverage"] = min(1.0, float(coverage_metrics[_mkey]["coverage"]))
+
+        # H12: Ensure expected P1 entry points also have corresponding data_flows when interfaces are omitted or partial
+        eps_without_flow = [
+            ep_id for ep_id in sorted(expected_ep_ids)
+            if ep_id not in flow_link_refs and ep_id not in covered_iface_eps
+        ]
+        if expected_ep_ids and not raw_interfaces:
+            ep_flow_covered = len(expected_ep_ids) - len(eps_without_flow)
+            coverage_metrics["interfaces"]["with_data_flow"] = ep_flow_covered
+            coverage_metrics["interfaces"]["total"] = len(expected_ep_ids)
+            coverage_metrics["interfaces"]["coverage"] = min(1.0, ep_flow_covered / len(expected_ep_ids))
+            coverage_metrics["interfaces"]["status"] = "PASS" if not eps_without_flow else "FAIL"
+        elif eps_without_flow:
+            coverage_metrics["interfaces"]["status"] = "FAIL"
 
         # Build detailed gaps
         if uncovered_modules:
@@ -6250,9 +6572,27 @@ def p2_validate_coverage(project_root: str, session_id: Optional[str] = None) ->
                 "items": uncovered_entry_points[:20],  # Limit to first 20
                 "truncated": len(uncovered_entry_points) > 20,
             })
+        if uncovered_interfaces or eps_without_flow:
+            gaps.append({
+                "gap_type": "uncovered_interface_data_flow",
+                "count": max(len(uncovered_interfaces), len(eps_without_flow)),
+                "reason": "Interfaces/entry points without corresponding data_flow",
+                "items": (uncovered_interfaces or [{"id": eid} for eid in eps_without_flow])[:20],
+                "truncated": max(len(uncovered_interfaces), len(eps_without_flow)) > 20,
+            })
 
-        # Check if should halt
-        if current_iteration > max_iterations and overall_status != "PASS":
+        # Recompute overall status after actual intersected counts and gap lists
+        all_pass = (
+            all(m["status"] == "PASS" for m in coverage_metrics.values())
+            and not uncovered_modules
+            and not uncovered_entry_points
+            and not uncovered_interfaces
+            and not eps_without_flow
+        )
+        overall_status = "PASS" if all_pass else "FAIL"
+
+        # Check if should halt after third failed round (F-06)
+        if current_iteration >= max_iterations and overall_status != "PASS":
             overall_status = "HALTED"
 
         # Calculate overall coverage percentage (average of all metrics, converted to %)
@@ -6286,10 +6626,10 @@ def p2_validate_coverage(project_root: str, session_id: Optional[str] = None) ->
             },
         }
 
-        # Write output file
+        # Write output file atomically under file lock
         output_file = data_dir / "P2_coverage_report.yaml"
-        with open(output_file, "w", encoding="utf-8") as f:
-            yaml.dump(output_data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+        with _file_lock(output_file):
+            _atomic_dump_yaml(output_file, output_data, sort_keys=False)
 
         result["status"] = "success"
         result["coverage_metrics"] = coverage_metrics
@@ -6439,8 +6779,25 @@ def p2_gap_analysis(project_root: str, session_id: Optional[str] = None) -> Dict
             result["error"] = "Coverage report not found. Run --p2-validate-coverage first."
             return result
 
-        with open(coverage_file, "r", encoding="utf-8") as f:
-            coverage_data = yaml.safe_load(f)
+        coverage_data = _safe_load_yaml_unique(coverage_file) or {}
+
+        # Enforce HALTED / max-iteration stop before generating round-4 remediation tasks
+        cov_status = str(coverage_data.get("overall_status", "")).upper()
+        iteration = int(coverage_data.get("iteration", coverage_data.get("iteration_number", 1)) or 1)
+        gaps = coverage_data.get("gaps", [])
+        if cov_status == "HALTED" or (gaps and iteration >= 3):
+            return {
+                "command": "p2_gap_analysis",
+                "status": "HALTED",
+                "overall_status": "HALTED",
+                "user_decision_required": True,
+                "halt_reason": coverage_data.get("halt_reason") or "Maximum P2 traversal iterations (3) reached",
+                "error": "Maximum iterations (3) reached (HALTED). Manual user decision required.",
+                "gaps_identified": gaps,
+                "gap_root_causes": {},
+                "remediation_tasks": [],
+                "output_file": None,
+            }
 
         # Read original traversal tasks
         tasks_file = data_dir / "P2_traversal_tasks.yaml"
@@ -6448,19 +6805,13 @@ def p2_gap_analysis(project_root: str, session_id: Optional[str] = None) -> Dict
             result["error"] = "Traversal tasks file not found."
             return result
 
-        with open(tasks_file, "r", encoding="utf-8") as f:
-            tasks_data = yaml.safe_load(f)
+        tasks_data = _safe_load_yaml_unique(tasks_file) or {}
 
-        # Read P1 data for module/entry point details
-        p1_file = data_dir / "P1_project_context.yaml"
-        with open(p1_file, "r", encoding="utf-8") as f:
-            p1_data = yaml.safe_load(f)
+        # Read P1 data (Dual-Output or Option-C)
+        p1_raw = load_phase_data(1, project_root, session_id=session_id)
+        p1_data = _unwrap_blocks(p1_raw) if p1_raw else {}
 
-        # Identify gaps
-        gaps = coverage_data.get("gaps", [])
         coverage_metrics = coverage_data.get("coverage_metrics", {})
-        # P2-GAP-04: Use consistent iteration_number field name
-        iteration = coverage_data.get("iteration", coverage_data.get("iteration_number", 1))
 
         # Find incomplete tasks and build task lookup
         original_tasks = tasks_data.get("traversal_tasks", [])
@@ -6548,10 +6899,10 @@ def p2_gap_analysis(project_root: str, session_id: Optional[str] = None) -> Dict
             },
         }
 
-        # Write output file
+        # Write output file atomically under lock
         output_file = data_dir / "P2_gap_tasks.yaml"
-        with open(output_file, "w", encoding="utf-8") as f:
-            yaml.dump(output_data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+        with _file_lock(output_file):
+            _atomic_dump_yaml(output_file, output_data, sort_keys=False)
 
         result["status"] = "success"
         result["gaps_identified"] = gaps
@@ -6615,8 +6966,7 @@ def p2_final_aggregation(project_root: str, session_id: Optional[str] = None) ->
 
         for source_name, source_file in source_files.items():
             if source_file.exists():
-                with open(source_file, "r", encoding="utf-8") as f:
-                    sources[source_name] = yaml.safe_load(f)
+                sources[source_name] = _safe_load_yaml_unique(source_file) or {}
 
         # Validate minimum sources
         if "critical_track" not in sources:
@@ -6628,25 +6978,34 @@ def p2_final_aggregation(project_root: str, session_id: Optional[str] = None) ->
         traversal_data = sources.get("traversal_results", {})
         coverage_data = sources.get("coverage_report", {})
 
-        # Merge DFD elements
+        # Merge DFD elements (including traversal interfaces and call_flows)
         aggregated_elements = {
             "external_interactors": [],
             "processes": [],
             "data_stores": [],
             "data_flows": [],
+            "interfaces": [],
+            "call_flows": [],
             "trust_boundaries": [],
         }
 
-        # Add from critical track
+        # Add from critical track (support nested dfd_elements wrapper)
+        critical_elements_root = critical_data.get("dfd_elements", critical_data) if isinstance(critical_data, dict) else {}
+        if not isinstance(critical_elements_root, dict):
+            critical_elements_root = {}
         for element_type in aggregated_elements.keys():
-            critical_elements = critical_data.get(element_type, [])
+            critical_elements = critical_elements_root.get(element_type)
+            if critical_elements is None and isinstance(critical_data, dict):
+                critical_elements = critical_data.get(element_type, [])
             if isinstance(critical_elements, list):
                 for elem in critical_elements:
-                    elem["source"] = "critical_track"
-                    aggregated_elements[element_type].append(elem)
+                    if isinstance(elem, dict):
+                        elem_copy = dict(elem)
+                        elem_copy["source"] = "critical_track"
+                        aggregated_elements[element_type].append(elem_copy)
 
-        # Add from traversal results (deduplicate by ID)
-        traversal_elements = traversal_data.get("discovered_elements", {})
+        # Add from traversal results (support merged_elements from p2_merge_traversal_results & discovered_elements)
+        traversal_elements = traversal_data.get("merged_elements") or traversal_data.get("discovered_elements", {})
         for element_type in aggregated_elements.keys():
             existing_ids = {e.get("id") for e in aggregated_elements[element_type]}
             trav_elements = traversal_elements.get(element_type, [])
@@ -6656,16 +7015,25 @@ def p2_final_aggregation(project_root: str, session_id: Optional[str] = None) ->
                         elem["source"] = "traversal_track"
                         aggregated_elements[element_type].append(elem)
 
-        # Calculate final coverage
-        final_coverage = coverage_data.get("coverage_percentage", 0)
-        if not coverage_data:
+        # Calculate final coverage (cap at 100% and require PASS coverage status with zero gaps)
+        final_coverage = min(100.0, float(coverage_data.get("coverage_percentage", 0) or 0))
+        cov_status_ok = True
+        if coverage_data:
+            cov_status_ok = (
+                str(coverage_data.get("overall_status", "")).upper() == "PASS"
+                and not coverage_data.get("gaps")
+            )
+        else:
             # Estimate coverage from sources
             total_modules = critical_data.get("module_count", 0)
             analyzed_modules = len(set(
                 e.get("module_id") for elements in aggregated_elements.values()
                 for e in elements if e.get("module_id")
             ))
-            final_coverage = (analyzed_modules / total_modules * 100) if total_modules > 0 else 0
+            final_coverage = min(100.0, (analyzed_modules / total_modules * 100)) if total_modules > 0 else 0.0
+            cov_status_ok = final_coverage >= 100.0
+
+        ready_for_p3 = (final_coverage >= 100.0) and cov_status_ok
 
         # Build aggregated output
         now = datetime.now().isoformat()
@@ -6681,24 +7049,27 @@ def p2_final_aggregation(project_root: str, session_id: Optional[str] = None) ->
             },
             "coverage": {
                 "final_percentage": round(final_coverage, 2),
-                "is_complete": final_coverage >= 100,
+                "is_complete": ready_for_p3,
+                "overall_status": coverage_data.get("overall_status", "UNKNOWN") if coverage_data else "ESTIMATED",
                 "critical_track_contribution": sum(
                     1 for elements in aggregated_elements.values()
-                    for e in elements if e.get("source") == "critical_track"
+                    for e in elements
+                    if (e.get("discovery_track") or e.get("track") or (e.get("source") if e.get("source") in ("critical_track", "traversal_track") else None)) == "critical_track"
                 ),
                 "traversal_track_contribution": sum(
                     1 for elements in aggregated_elements.values()
-                    for e in elements if e.get("source") == "traversal_track"
+                    for e in elements
+                    if (e.get("discovery_track") or e.get("track") or (e.get("source") if e.get("source") in ("critical_track", "traversal_track") else None)) == "traversal_track"
                 ),
             },
             "iteration_history": traversal_data.get("iteration_history", []),
-            "ready_for_p3": final_coverage >= 100,
+            "ready_for_p3": ready_for_p3,
         }
 
-        # Write final aggregated file
+        # Write final aggregated file atomically under file lock
         output_file = data_dir / "P2_final_aggregated.yaml"
-        with open(output_file, "w", encoding="utf-8") as f:
-            yaml.dump(aggregated_output, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+        with _file_lock(output_file):
+            _atomic_dump_yaml(output_file, aggregated_output, sort_keys=False)
 
         result["status"] = "success"
         result["aggregation_complete"] = True
@@ -6754,23 +7125,33 @@ def p2_dispatch_gap_tasks(project_root: str, session_id: Optional[str] = None) -
             result["error"] = "P2_gap_tasks.yaml not found. Run --p2-gap-analysis first."
             return result
 
-        with open(gap_file, "r", encoding="utf-8") as f:
-            gap_data = yaml.safe_load(f)
+        gap_data = _safe_load_yaml_unique(gap_file) or {}
+
+        # Respect HALTED state in P2_coverage_report.yaml or P2_gap_tasks.yaml
+        cov_file = data_dir / "P2_coverage_report.yaml"
+        cov_status = ""
+        if cov_file.exists() and not cov_file.is_symlink():
+            cov_doc = _safe_load_yaml_unique(cov_file) or {}
+            cov_status = str(cov_doc.get("overall_status", "")).upper()
 
         remediation_tasks = gap_data.get("remediation_tasks", [])
         iteration_status = gap_data.get("iteration_status", {})
-        current_iteration = iteration_status.get("current", 1)
+        current_iteration = int(iteration_status.get("current", iteration_status.get("iteration_number", 1)) or 1)
 
-        if not remediation_tasks:
+        if not remediation_tasks and cov_status != "HALTED":
             result["status"] = "success"
             result["message"] = "No gap tasks to dispatch. Coverage is complete."
             result["next_action"] = "p2_final_aggregation"
             return result
 
-        # Check iteration limit
-        if current_iteration > 3:
-            result["status"] = "error"
-            result["error"] = "Maximum iterations (3) exceeded. Manual intervention required."
+        # Check iteration limit and HALTED guard (iteration 3 halt prohibits round-4 dispatch)
+        if cov_status == "HALTED" or current_iteration >= 3 or any(
+            isinstance(t, dict) and int(t.get("iteration_number", 1) or 1) > 3 for t in remediation_tasks
+        ):
+            result["status"] = "HALTED"
+            result["overall_status"] = "HALTED"
+            result["user_decision_required"] = True
+            result["error"] = "Maximum iterations (3) reached (HALTED). Manual intervention required."
             result["unresolved_tasks"] = remediation_tasks
             return result
 
@@ -6812,8 +7193,8 @@ def p2_dispatch_gap_tasks(project_root: str, session_id: Optional[str] = None) -
         }
 
         output_file = data_dir / "P2_dispatched_tasks.yaml"
-        with open(output_file, "w", encoding="utf-8") as f:
-            yaml.dump(dispatch_output, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+        with _file_lock(output_file):
+            _atomic_dump_yaml(output_file, dispatch_output, sort_keys=False)
 
         result["status"] = "success"
         result["tasks_dispatched"] = len(dispatched)
@@ -6925,8 +7306,7 @@ def p1_check_doc_analysis_required(project_root: str, session_id: Optional[str] 
             result["status"] = "error"
             return result
 
-        with open(static_discovery_file, "r", encoding="utf-8") as f:
-            static_data = yaml.safe_load(f)
+        static_data = _safe_load_yaml_unique(static_discovery_file)
 
         # Extract documentation quality info
         documentation = static_data.get("documentation", {})
@@ -7009,8 +7389,7 @@ def p1_source_alignment(project_root: str, session_id: Optional[str] = None) -> 
         static_discovery_file = data_dir / "P1_static_discovery.yaml"
         static_data = None
         if static_discovery_file.exists():
-            with open(static_discovery_file, "r", encoding="utf-8") as f:
-                static_data = yaml.safe_load(f)
+            static_data = _safe_load_yaml_unique(static_discovery_file)
             result["sources_found"].append("static_discovery")
 
         # Source B: Extract doc info from P1_project_context.yaml documentation section
@@ -7018,16 +7397,14 @@ def p1_source_alignment(project_root: str, session_id: Optional[str] = None) -> 
         doc_inventory_file = data_dir / "P1_doc_inventory.yaml"
         doc_data = None
         if doc_inventory_file.exists():
-            with open(doc_inventory_file, "r", encoding="utf-8") as f:
-                doc_data = yaml.safe_load(f)
+            doc_data = _safe_load_yaml_unique(doc_inventory_file)
             result["sources_found"].append("doc_inventory")
 
         # Source C: P1_project_context.yaml (LLM synthesis)
         p1_file = data_dir / "P1_project_context.yaml"
         llm_data = None
         if p1_file.exists():
-            with open(p1_file, "r", encoding="utf-8") as f:
-                llm_data = yaml.safe_load(f)
+            llm_data = _safe_load_yaml_unique(p1_file)
             result["sources_found"].append("llm_synthesis")
 
         # Check minimum sources
@@ -7170,10 +7547,10 @@ def p1_source_alignment(project_root: str, session_id: Optional[str] = None) -> 
             ),
         }
 
-        # Write alignment report
+        # Write alignment report atomically under lock
         output_file = data_dir / "P1_source_alignment.yaml"
-        with open(output_file, "w", encoding="utf-8") as f:
-            yaml.dump(alignment_report, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+        with _file_lock(output_file):
+            _atomic_dump_yaml(output_file, alignment_report, sort_keys=False)
 
         result["status"] = "success"
         result["alignment_score"] = round(overall_score, 3)
@@ -7424,6 +7801,21 @@ Examples:
         action="store_true",
         help="Execute all end-to-end coverage verifications"
     )
+    mode_group.add_argument(
+        "--reopen",
+        action="store_true",
+        help="Reopen phase K..8 (and T-09) safely under unified meta->session->queue locks"
+    )
+    mode_group.add_argument(
+        "--p8r-open",
+        action="store_true",
+        help="Idempotently open/resume optional T-09 P8R task after P1..P8 complete"
+    )
+    mode_group.add_argument(
+        "--p8r-finalize",
+        action="store_true",
+        help="Validate P8R_manifest.yaml and finalize session status to completed"
+    )
 
     # Common arguments
     parser.add_argument(
@@ -7459,6 +7851,11 @@ Examples:
         "--force",
         action="store_true",
         help="Force action (e.g., create new session even with incomplete sessions)"
+    )
+    parser.add_argument(
+        "--detailed",
+        action="store_true",
+        help="Seed detailed 9-task queue (P8 + P8R) when initializing a session"
     )
 
     # Session management arguments
@@ -7542,7 +7939,7 @@ Examples:
         if not args.project:
             parser.error("--init requires --project")
         project_path = args.path or args.root
-        result = init_session(args.project, project_path, force=args.force)
+        result = init_session(args.project, project_path, force=args.force, detailed=args.detailed)
 
     elif args.check_session:
         result = check_session(args.root)
@@ -7569,18 +7966,20 @@ Examples:
     elif args.store:
         if not args.phase or not args.input_json:
             parser.error("--store requires --phase and --input-json")
-        result = store_json(args.input_json, args.phase, args.root, args.block)
+        result = store_json(args.input_json, args.phase, args.root, args.block, session_id=args.session_id)
 
     elif args.query:
         if args.threats_for_element:
-            result = query_threats_for_element(args.threats_for_element, args.root)
+            result = query_threats_for_element(args.threats_for_element, args.root, session_id=args.session_id)
         elif args.phase:
             result = query_phase(
                 args.phase,
                 args.root,
                 query_type=args.type,
                 element_id=args.element,
-                summary=args.summary
+                block_name=args.block,
+                summary=args.summary,
+                session_id=args.session_id
             )
         else:
             parser.error("--query requires --phase or --threats-for-element")
@@ -7588,7 +7987,7 @@ Examples:
     elif args.validate:
         if not args.phase:
             parser.error("--validate requires --phase")
-        result = validate_phase(args.phase, args.root)
+        result = validate_phase(args.phase, args.root, session_id=args.session_id)
 
     elif args.aggregate:
         if not args.phases:
@@ -7597,7 +7996,7 @@ Examples:
         invalid = [p for p in phase_list if p < 1 or p > 8]
         if invalid:
             parser.error(f"--phases values must be 1-8, got invalid: {invalid}")
-        result = aggregate_phases(phase_list, args.root, args.format)
+        result = aggregate_phases(phase_list, args.root, args.format, session_id=args.session_id)
 
     elif args.status:
         session = load_session(args.root, session_id=args.session_id)
@@ -7614,24 +8013,24 @@ Examples:
 
     # Checkpoint validations
     elif args.validate_cp1:
-        result = validate_cp1_threat_conservation(args.root, args.markdown_mode)
+        result = validate_cp1_threat_conservation(args.root, args.markdown_mode, session_id=args.session_id)
 
     elif args.validate_cp2:
-        result = validate_cp2_vr_threat_refs(args.root, args.markdown_mode)
+        result = validate_cp2_vr_threat_refs(args.root, args.markdown_mode, session_id=args.session_id)
 
     elif args.validate_cp3:
-        result = validate_cp3_report_conservation(args.root)
+        result = validate_cp3_report_conservation(args.root, session_id=args.session_id, markdown_mode=args.markdown_mode)
 
     elif args.validate_all_cp:
-        result = validate_all_checkpoints(args.root, args.markdown_mode)
+        result = validate_all_checkpoints(args.root, args.markdown_mode, session_id=args.session_id)
 
     elif args.validate_ids:
         if not args.phase:
             parser.error("--validate-ids requires --phase")
-        result = validate_id_formats_in_phase(args.phase, args.root)
+        result = validate_id_formats_in_phase(args.phase, args.root, session_id=args.session_id)
 
     elif args.validate_workflow:
-        result = validate_workflow_complete(args.root)
+        result = validate_workflow_complete(args.root, session_id=args.session_id)
 
     elif args.phase_end:
         if not args.phase:
@@ -7642,6 +8041,51 @@ Examples:
             markdown_file=args.file,
             session_id=args.session_id
         )
+
+    elif args.reopen:
+        if not args.phase:
+            parser.error("--reopen requires --phase")
+        sdir = _safe_session_dir(args.root, args.session_id, require_exists=True) if args.session_id else get_current_session_dir(args.root)
+        if not sdir and not args.session_id:
+            last_sid = (_load_session_meta(args.root) or {}).get("last_completed")
+            if last_sid:
+                sdir = _safe_session_dir(args.root, last_sid, require_exists=True)
+        if not sdir:
+            parser.error("--reopen requires active session, completed session, or --session-id")
+        tq_path = sdir / "task_queue.yaml"
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import task_state as _ts
+        _ns = argparse.Namespace(phase=str(args.phase), id=None, root=args.root, session_id=sdir.name)
+        _ts._reopen_coupled(tq_path, _ns)
+        return
+
+    elif args.p8r_open:
+        sdir = _safe_session_dir(args.root, args.session_id, require_exists=True) if args.session_id else get_current_session_dir(args.root)
+        if not sdir and not args.session_id:
+            last_sid = (_load_session_meta(args.root) or {}).get("last_completed")
+            if last_sid:
+                sdir = _safe_session_dir(args.root, last_sid, require_exists=True)
+        if not sdir:
+            parser.error("--p8r-open requires active session, completed session, or --session-id")
+        tq_path = sdir / "task_queue.yaml"
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import task_state as _ts
+        _ns = argparse.Namespace(root=args.root, session_id=sdir.name)
+        _ts._p8r_open_coupled(tq_path, _ns)
+        return
+
+    elif args.p8r_finalize:
+        sdir = _safe_session_dir(args.root, args.session_id, require_exists=True) if args.session_id else get_current_session_dir(args.root)
+        if not sdir and not args.session_id:
+            last_sid = (_load_session_meta(args.root) or {}).get("last_completed")
+            if last_sid:
+                sdir = _safe_session_dir(args.root, last_sid, require_exists=True)
+        target_sid = sdir.name if sdir else args.session_id
+        result = finalize_p8r_session(args.root, session_id=target_sid)
 
     # P2 Full Traversal Commands
     elif args.p2_extract_tasks:
@@ -7686,7 +8130,10 @@ Examples:
 
     # F10: Normalize error response — ensure both status fields present
     if result:
-        if "overall_status" in result and "status" not in result:
+        if "error" in result and "status" not in result and "overall_status" not in result:
+            result["status"] = "error"
+            result["overall_status"] = "error"
+        elif "overall_status" in result and "status" not in result:
             result["status"] = result["overall_status"]
         elif "status" in result and "overall_status" not in result:
             result["overall_status"] = result["status"]
@@ -7701,7 +8148,7 @@ Examples:
         # Exit code per WORKFLOW.md contract (F3 fix)
         status = result.get("overall_status") or result.get("status", "")
         status_lower = status.lower() if isinstance(status, str) else ""
-        if status_lower in ("error", "blocking", "fail"):
+        if status_lower in ("error", "blocking", "fail", "blocked", "halted"):
             sys.exit(1)
         elif status_lower in ("warning", "warn"):
             sys.exit(2)

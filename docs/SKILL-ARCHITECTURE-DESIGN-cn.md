@@ -1,9 +1,9 @@
-<!-- Threat Modeling Skill | Version 3.1.0 (20260313a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # STRIDE 威胁建模系统架构分析
 
-> **版本**: 3.1.0
-> **日期**: 2026-01-03 (updated 2026-03-13)
+> **版本**: 3.3.0 (20261130b) — 详见 [TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md](./TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md)
+> **日期**: 2026-01-03 (updated 2026-11-30)
 > **目的**: 包含图表和模块关系的综合系统架构分析
 
 > **注意 (v2.1.0)**: 目录结构已重构:
@@ -18,7 +18,7 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────────────────┐
-│                           Code-First Deep Risk Analysis System v3.1.0                                      │
+│                           Code-First Deep Risk Analysis System v3.3.0                                      │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │                                                                                              │
 │  ┌───────────────────────────────────────────────────────────────────────────────────────┐ │
@@ -86,7 +86,7 @@
 │  │  ├── stride_matrix.py (7.6KB)        ◄── Phase 5: STRIDE per Interaction            │ │
 │  │  │   └── 威胁类别计算                                                                │ │
 │  │  │                                                                                    │ │
-│  │  └── phase_data.py                    ◄── 跨阶段数据和验证 (v3.1.0)                  │ │
+│  │  └── phase_data.py                    ◄── 跨阶段数据和验证 (v3.3.0)                  │ │
 │  │      └── YAML提取, CP1/CP2/CP3验证                                                   │ │
 │  │                                                                                        │ │
 │  │  [仅开发环境 - 不含于发布版本]                                                         │ │
@@ -106,12 +106,12 @@
 │  │  ┌─────────────────────────────┐  ┌─────────────────────────────────────────────────┐│ │
 │  │  │    SQLite 数据库            │  │           YAML 知识文件                          ││ │
 │  │  │                             │  │                                                   ││ │
-│  │  │  security_kb.sqlite (14MB)  │  │  security-design.yaml (17KB)                     ││ │
+│  │  │  security_kb.sqlite (~8.3MB)│  │  security-design.yaml (17KB)                     ││ │
 │  │  │  ├── CWE (974)              │  │  ├── 16 个安全域                                  ││ │
 │  │  │  ├── CAPEC (615)            │  │  └── 安全域 → STRIDE 映射                        ││ │
 │  │  │  ├── ATT&CK (835)           │  │                                                   ││ │
-│  │  │  ├── WSTG (121)             │  │  stride-library.yaml (5KB)                       ││ │
-│  │  │  ├── MASTG (206)            │  │  ├── STRIDE 类别                                  ││ │
+│  │  │  ├── WSTG (109)             │  │  stride-library.yaml (5KB)                       ││ │
+│  │  │  ├── MASTG (92)             │  │  ├── STRIDE 类别                                  ││ │
 │  │  │  ├── ASVS (345)             │  │  └── 元素→威胁映射                               ││ │
 │  │  │  ├── 合规 (115)             │  │                                                   ││ │
 │  │  │  └── 嵌入向量 (3,278)       │  │  capec-mappings.yaml (300KB)                     ││ │
@@ -533,7 +533,7 @@
 │  ├─ --stride-compliance         │    │    │    │    │    │    │    │ ●  │                  │
 │  └─ --search (语义)             │    │    │ ○  │ ○  │ ○  │ ○  │ ○  │    │                  │
 │                                 │    │    │    │    │    │    │    │    │                  │
-│  phase_data.py (v3.1.0)         │ ●  │ ●  │    │    │ ●  │ ●  │ ●  │ ●● │                  │
+│  phase_data.py (v3.3.0)         │ ●  │ ●  │    │    │ ●  │ ●  │ ●  │ ●● │                  │
 │  └─ 跨阶段数据和CP验证          │    │    │    │    │    │    │    │    │                  │
 │                                                                                              │
 │  图例: ●● 主要使用  ● 次要使用  ○ 可选使用                                                │
@@ -689,11 +689,11 @@
 | | 嵌入向量 | 3,278 | 4.8MB |
 | **第2层** | 安全控制 | 18 文件 | - |
 | | OWASP 参考 | 73 文件 | - |
-| **第3层** | WSTG | 121 | - |
-| | MASTG | 206 | - |
+| **第3层** | WSTG | 109 | - |
+| | MASTG | 92 | - |
 | | ASVS | 345 | - |
 | **第4层** | 合规 | 115 控制 | - |
-| **核心库总计** | security_kb.sqlite | - | 14MB |
+| **核心库总计** | security_kb.sqlite | - | ~8.3MB |
 | **扩展库总计** | security_kb_extension.sqlite | - | 304MB |
 
 ---
@@ -828,5 +828,9 @@
 
 ---
 
-**文档版本**: 2.1.1
-**最后更新**: 2026-01-04
+7. **v3.3.0 双层状态机与三宿主任务镜像 (P14 v4)**: `phase_data.py`（外层 `P1..P8[P8R]` 领域状态）+ `task_state.py`（内层 TESM `S1-THINKING..S4-REFLECTING` + `fcntl`/原子写 `task_queue.yaml`）作为唯一真实来源，由 Lead 单写者按宿主能力条件投影到 Claude Code / Codex / Antigravity 任务面板，详见 [TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md](./TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md)。
+
+---
+
+**文档版本**: 3.3.0 (20261130b)
+**最后更新**: 2026-11-30

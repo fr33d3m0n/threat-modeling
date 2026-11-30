@@ -1,8 +1,18 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
-# Threat Modeling Skill v3.2.0
+# Threat Modeling Skill v3.3.0
 
 AI原生的自动化软件风险分析 Skill。LLM驱动，Code-First 方法，支持完整的安全风险评估、威胁建模、安全分析、安全审计和渗透测试。
+
+## v3.3.0 新特性
+
+- **双层状态机与模块化 `scripts/stride_lib/`**：外层领域 FSM（`P1..P8[P8R]`）与 TESM（`task_state.py`）协同，新增 `accepted_payload_sha256` 载荷摘要追踪、联动 `--reopen`/`--p8r-open`、`meta -> session -> queue` 单调锁序、`if-still-owned` 回滚守卫，以及 9 个 `stride_lib` 模块与兼容门面
+- **三宿主 TUI 任务列表镜像（P14 v4）**：按当前上下文工具能力条件镜像到 **Claude Code**（`TaskCreate`/`TaskUpdate`/`TaskList` 及延迟加载 `ToolSearch`，或 `TodoWrite`）、**Codex CLI**（`update_plan`）与 **Antigravity CLI (`agy`)**（`update_steps`），坚持 Lead 单写者隔离与零试探原则
+- **Prompt 与压缩窗口加固（B-081）**：统一 `${CLAUDE_SKILL_DIR}` 路径锚点，精简 `SKILL.md` 至 20k 压缩窗口内（渲染后 `18,208` 字符 <= `19,851`），新增 `LA`（Least Agency）原则及大规范 `46,080` 字节读至末尾约束
+- **重建 SQLite 知识库与端到端安全加固**：原子化构建 `security_kb.sqlite`（`974` CWE/FTS、`306` CAPEC->ATT&CK、`109/92/345` WSTG/MASTG/ASVS 5.0、`--kb-path`）、有界 YAML + `O_NOFOLLOW`、`stride_matrix` 类型归一化与范围校验、`active_excluded_overlap` 与 `GAP-*` `finding_refs` 聚合、`PROSE_FALLBACK_REMOVED` 与 Mermaid `10.9.1` SRI/XSS 净化
+- **形式化、回归与盲测验证**：覆盖 `test_formal_properties.py`、`test_task_surface_sync.py`、`test_v330b_remediation.py` 及只读密封 `test_holdout_v330b.py`；架构设计见 [`docs/TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md`](docs/TASK-SURFACE-MIRROR-AND-ARCH-DESIGN.md)
+
+完整版本历史请参见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## v3.2.0 新特性
 
@@ -48,7 +58,7 @@ git clone https://github.com/fr33d3m0n/threat-modeling.git \
 
 ### 依赖要求
 
-- Claude Code CLI
+- Claude Code CLI / Codex CLI / Antigravity CLI (`agy`)
 - Python 3.10+
 - SQLite3（用于知识库查询）
 
@@ -313,19 +323,19 @@ Skill 支持 **6 种灵活的应用模式**，不仅限于标准的8阶段工作
 
 ```
 {PROJECT_ROOT}/
-├── Risk_Assessment_Report/           # 最终报告 (P8)
-│   ├── {PROJECT}-RISK-ASSESSMENT-REPORT.md
-│   ├── {PROJECT}-RISK-INVENTORY.md
-│   ├── {PROJECT}-PENETRATION-TEST-PLAN.md
-│   └── ...
-└── .phase_working/{SESSION_ID}/      # 工作数据
-    ├── data/                         # YAML阶段数据
-    │   ├── P1_project_context.yaml
-    │   ├── P2_dfd_elements.yaml
-    │   └── ...
-    └── reports/                      # Markdown报告
-        ├── P1-PROJECT-UNDERSTANDING.md
-        └── ...
+└── Risk_Assessment_Report/           # 最终报告 (P8)
+    ├── {PROJECT}-RISK-ASSESSMENT-REPORT.md
+    ├── {PROJECT}-RISK-INVENTORY.md
+    ├── {PROJECT}-PENETRATION-TEST-PLAN.md
+    ├── ...
+    └── .phase_working/{SESSION_ID}/  # 工作数据
+        ├── data/                     # YAML阶段数据
+        │   ├── P1_project_context.yaml
+        │   ├── P2_dfd_elements.yaml
+        │   └── ...
+        └── reports/                  # Markdown报告
+            ├── P1-PROJECT-UNDERSTANDING.md
+            └── ...
 ```
 
 ## 脚本命令
@@ -355,7 +365,7 @@ python scripts/unified_kb_query.py --all-llm
 python scripts/module_discovery.py /path/to/project --p1-discovery
 ```
 
-### 阶段数据管理
+### 阶段数据与任务队列管理
 
 ```bash
 # 查询前一阶段数据
@@ -364,8 +374,11 @@ python scripts/phase_data.py --query --phase 1 --root /path/to/project
 # 验证阶段输出
 python scripts/phase_data.py --validate --phase 2 --root /path/to/project
 
-# 初始化新会话
+# 初始化新会话（自动初始化 task_queue.yaml）
 python scripts/phase_data.py --init --project "PROJECT-NAME" --path /path/to/project
+
+# 查询 TESM 任务队列
+python scripts/task_state.py --state Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml --summary
 ```
 
 ## 8阶段工作流

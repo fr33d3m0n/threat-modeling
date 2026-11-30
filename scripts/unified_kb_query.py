@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
+# Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause
 
 """
 Unified Security Knowledge Base Query Tool for STRIDE Threat Modeling.
@@ -57,6 +57,87 @@ try:
 except ImportError:
     print("Error: PyYAML not installed. Run: pip install pyyaml")
     sys.exit(1)
+
+MAX_YAML_BYTES = 16 * 1024 * 1024
+MAX_YAML_ALIASES = 256
+MAX_YAML_NODES = 100000
+MAX_YAML_DEPTH = 64
+
+
+def safe_load_yaml_bounded(raw_text: str) -> Any:
+    """Parse curated KB YAML within size, alias, node, and nesting bounds."""
+    if not raw_text:
+        return None
+    if len(raw_text.encode("utf-8")) > MAX_YAML_BYTES:
+        raise ValueError(f"YAML payload exceeds {MAX_YAML_BYTES} byte cap")
+    if len(re.findall(r"(?<!\S)\*[A-Za-z0-9_-]+", raw_text)) > MAX_YAML_ALIASES:
+        raise ValueError(f"YAML aliases exceed {MAX_YAML_ALIASES}")
+    loader = yaml.SafeLoader(raw_text)
+    node_count = 0
+
+    def _walk(node: Any, depth: int) -> None:
+        nonlocal node_count
+        if depth > MAX_YAML_DEPTH:
+            raise ValueError(f"YAML nesting depth exceeds {MAX_YAML_DEPTH}")
+        node_count += 1
+        if node_count > MAX_YAML_NODES:
+            raise ValueError(f"YAML node count exceeds {MAX_YAML_NODES}")
+        if isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                _walk(item, depth + 1)
+        elif isinstance(node, yaml.MappingNode):
+            for k, v in node.value:
+                _walk(k, depth + 1)
+                _walk(v, depth + 1)
+
+    try:
+        root = loader.get_single_node()
+        if root is None:
+            return None
+        _walk(root, 0)
+        return loader.construct_document(root)
+    finally:
+        loader.dispose()
+
+
+def _connect_readonly_sqlite(db_path: Path) -> Optional[sqlite3.Connection]:
+    """Open SQLite DB strictly read-only, avoiding spurious -wal/-shm sidecars on clean packages."""
+    if not db_path.exists():
+        return None
+    resolved = db_path.resolve()
+    wal_path = resolved.parent / f"{resolved.name}-wal"
+    shm_path = resolved.parent / f"{resolved.name}-shm"
+    has_sidecars = False
+    for sidecar in (wal_path, shm_path):
+        try:
+            # Use os.lstat directly: Python 3.14 Path.exists()/is_symlink() swallow non-ENOENT OSErrors like EIO.
+            os.lstat(sidecar)
+            has_sidecars = True
+            break
+        except FileNotFoundError:
+            continue
+        except OSError:
+            has_sidecars = True
+            break
+    suffixes = (
+        ("?mode=ro", "?mode=ro&immutable=1")
+        if has_sidecars
+        else ("?mode=ro&immutable=1", "?mode=ro")
+    )
+    last_err = None
+    for suffix in suffixes:
+        conn = None
+        try:
+            conn = sqlite3.connect(f"{resolved.as_uri()}{suffix}", uri=True)
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+            return conn
+        except sqlite3.Error as exc:
+            last_err = exc
+            if conn is not None:
+                conn.close()
+    if last_err is not None:
+        logger.warning(f"Could not open read-only SQLite {db_path}: {last_err}")
+    return None
 
 
 # =============================================================================
@@ -250,6 +331,23 @@ class NVDClient:
 # Semantic Search Engine
 # =============================================================================
 
+def _parse_json_or_csv(raw_value: Optional[str]) -> List[str]:
+    """Parse JSON-encoded string lists (from build_knowledge_base.py) with CSV fallback."""
+    if not raw_value:
+        return []
+    text = str(raw_value).strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(item).strip() for item in parsed if str(item).strip()]
+        except json.JSONDecodeError:
+            pass
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
 class SemanticSearcher:
     """
     Semantic search engine for CWE/CAPEC descriptions.
@@ -258,10 +356,10 @@ class SemanticSearcher:
     Optionally supports sentence-transformers for higher-quality embeddings.
 
     Features:
-    - Lazy index building (on first search)
+    - Lazy model + index building (on first search)
     - Multi-source search (CWE + CAPEC)
     - Configurable result limit
-    - Fallback to keyword matching if vectorization fails
+    - Fallback to keyword matching if vectorization fails or sklearn is absent
     """
 
     def __init__(self, db_path: Path):
@@ -271,22 +369,66 @@ class SemanticSearcher:
         self._index_data = []  # [(id, type, name, description), ...]
         self._index_built = False
         self._use_transformers = False
+        self._model = None
+        self._embeddings = None
+        self._np = None
+        self._cosine_similarity = None
+        self._search_method = "uninitialized"
 
-        # Try to import sentence-transformers for better embeddings
+    def _load_data(self) -> None:
+        if self._index_data:
+            return
+        conn = _connect_readonly_sqlite(self.db_path)
+        if not conn:
+            return
+        try:
+            cursor = conn.cursor()
+            try:
+                cursor.execute("SELECT id, name, description FROM cwe WHERE description IS NOT NULL AND description != ''")
+                for row in cursor.fetchall():
+                    self._index_data.append({
+                        "id": row[0],
+                        "type": "CWE",
+                        "name": row[1] or "",
+                        "description": row[2] or "",
+                        "text": f"{row[1] or ''} {row[2] or ''}".strip()
+                    })
+            except sqlite3.OperationalError as e:
+                logger.warning(f"Could not load CWE data: {e}")
+
+            try:
+                cursor.execute("SELECT id, name, description FROM capec WHERE description IS NOT NULL AND description != ''")
+                for row in cursor.fetchall():
+                    self._index_data.append({
+                        "id": row[0],
+                        "type": "CAPEC",
+                        "name": row[1] or "",
+                        "description": row[2] or "",
+                        "text": f"{row[1] or ''} {row[2] or ''}".strip()
+                    })
+            except sqlite3.OperationalError as e:
+                logger.warning(f"Could not load CAPEC data: {e}")
+        finally:
+            conn.close()
+
+    def _build_index(self):
+        """Build search index lazily from SQLite database."""
+        if self._index_built:
+            return
+
+        self._load_data()
+        if not self._index_data:
+            logger.error("No data loaded for semantic search index")
+            return
+
         try:
             from sentence_transformers import SentenceTransformer
             self._model = SentenceTransformer('all-MiniLM-L6-v2')
-            self._embeddings = None
             self._use_transformers = True
             logger.info("Using sentence-transformers for semantic search")
-        except ImportError:
+        except (ImportError, OSError, RuntimeError, ValueError):
             self._model = None
-            logger.info("Using TF-IDF for semantic search (install sentence-transformers for better results)")
-
-    def _build_index(self):
-        """Build search index from SQLite database."""
-        if self._index_built:
-            return
+            self._use_transformers = False
 
         try:
             from sklearn.feature_extraction.text import TfidfVectorizer
@@ -295,55 +437,18 @@ class SemanticSearcher:
             self._np = np
             self._cosine_similarity = cosine_similarity
         except ImportError:
-            logger.error("sklearn not available for semantic search")
+            logger.warning("sklearn not available; using keyword-overlap fallback for semantic search")
+            self._search_method = "keyword_fallback"
+            self._index_built = True
             return
 
-        conn = sqlite3.connect(str(self.db_path))
-        cursor = conn.cursor()
-
-        # Load CWE data
-        try:
-            cursor.execute("SELECT id, name, description FROM cwe WHERE description IS NOT NULL AND description != ''")
-            for row in cursor.fetchall():
-                self._index_data.append({
-                    "id": row[0],
-                    "type": "CWE",
-                    "name": row[1] or "",
-                    "description": row[2] or "",
-                    "text": f"{row[1] or ''} {row[2] or ''}".strip()
-                })
-        except sqlite3.OperationalError as e:
-            logger.warning(f"Could not load CWE data: {e}")
-
-        # Load CAPEC data
-        try:
-            cursor.execute("SELECT id, name, description FROM capec WHERE description IS NOT NULL AND description != ''")
-            for row in cursor.fetchall():
-                self._index_data.append({
-                    "id": row[0],
-                    "type": "CAPEC",
-                    "name": row[1] or "",
-                    "description": row[2] or "",
-                    "text": f"{row[1] or ''} {row[2] or ''}".strip()
-                })
-        except sqlite3.OperationalError as e:
-            logger.warning(f"Could not load CAPEC data: {e}")
-
-        conn.close()
-
-        if not self._index_data:
-            logger.error("No data loaded for semantic search index")
-            return
-
-        # Build index based on available method
         texts = [item["text"] for item in self._index_data]
 
         if self._use_transformers and self._model:
-            # Use sentence-transformers for high-quality embeddings
             logger.info(f"Building sentence-transformer embeddings for {len(texts)} items...")
             self._embeddings = self._model.encode(texts, show_progress_bar=False)
+            self._search_method = "sentence-transformers"
         else:
-            # Use TF-IDF vectorization
             logger.info(f"Building TF-IDF index for {len(texts)} items...")
             self._tfidf = TfidfVectorizer(
                 max_features=5000,
@@ -352,59 +457,67 @@ class SemanticSearcher:
                 sublinear_tf=True
             )
             self._tfidf_matrix = self._tfidf.fit_transform(texts)
+            self._search_method = "tfidf"
 
         self._index_built = True
         logger.info(f"Semantic search index built: {len(self._index_data)} entries")
 
+    def _keyword_fallback_search(self, query: str, top_k: int, entry_type: Optional[str]) -> List[Dict]:
+        terms = [t for t in re.findall(r"[A-Za-z0-9_-]{2,}", query.lower())]
+        if not terms:
+            return []
+        scored = []
+        for item in self._index_data:
+            if entry_type and item["type"] != entry_type.upper():
+                continue
+            hay = item["text"].lower()
+            hits = sum(1 for t in terms if t in hay)
+            if hits > 0:
+                score = hits / len(terms)
+                scored.append((score, item))
+        scored.sort(key=lambda x: (-x[0], x[1]["id"]))
+        return [
+            {
+                "id": item["id"],
+                "type": item["type"],
+                "name": item["name"],
+                "description": item["description"][:300] + "..." if len(item["description"]) > 300 else item["description"],
+                "similarity_score": round(score, 4),
+            }
+            for score, item in scored[:top_k]
+        ]
+
     def search(self, query: str, top_k: int = 10, entry_type: Optional[str] = None) -> List[Dict]:
-        """
-        Search for semantically similar CWE/CAPEC entries.
-
-        Args:
-            query: Natural language query
-            top_k: Number of results to return
-            entry_type: Filter by type ('CWE', 'CAPEC', or None for both)
-
-        Returns:
-            List of matching entries with similarity scores
-        """
+        """Search for semantically similar CWE/CAPEC entries."""
         self._build_index()
 
         if not self._index_built or not self._index_data:
             return []
 
+        if self._search_method == "keyword_fallback" or (
+            self._embeddings is None and self._tfidf is None
+        ):
+            return self._keyword_fallback_search(query, top_k, entry_type)
+
         try:
             if self._use_transformers and self._model and self._embeddings is not None:
-                # Sentence-transformer search
                 query_embedding = self._model.encode([query])[0]
-                similarities = self._cosine_similarity(
-                    [query_embedding],
-                    self._embeddings
-                )[0]
+                similarities = self._cosine_similarity([query_embedding], self._embeddings)[0]
             else:
-                # TF-IDF search
                 query_vec = self._tfidf.transform([query])
                 similarities = self._cosine_similarity(query_vec, self._tfidf_matrix)[0]
 
-            # Get top-k indices
             top_indices = self._np.argsort(similarities)[::-1]
-
             results = []
             for idx in top_indices:
                 if len(results) >= top_k:
                     break
-
                 item = self._index_data[idx]
                 score = float(similarities[idx])
-
-                # Skip low-relevance results
-                if score < 0.05:
+                if score != score or score < 0.05:  # NaN-safe threshold
                     continue
-
-                # Apply type filter
                 if entry_type and item["type"] != entry_type.upper():
                     continue
-
                 results.append({
                     "id": item["id"],
                     "type": item["type"],
@@ -412,17 +525,14 @@ class SemanticSearcher:
                     "description": item["description"][:300] + "..." if len(item["description"]) > 300 else item["description"],
                     "similarity_score": round(score, 4),
                 })
-
             return results
-
         except (ValueError, TypeError, RuntimeError) as e:
-            logger.error(f"Semantic search error: {e}")
-            return []
+            logger.error(f"Semantic search error, falling back to keywords: {e}")
+            return self._keyword_fallback_search(query, top_k, entry_type)
 
     def get_index_stats(self) -> Dict:
         """Get statistics about the search index."""
-        self._build_index()
-
+        self._load_data()
         cwe_count = sum(1 for item in self._index_data if item["type"] == "CWE")
         capec_count = sum(1 for item in self._index_data if item["type"] == "CAPEC")
 
@@ -430,7 +540,7 @@ class SemanticSearcher:
             "total_indexed": len(self._index_data),
             "cwe_count": cwe_count,
             "capec_count": capec_count,
-            "search_method": "sentence-transformers" if self._use_transformers else "tfidf",
+            "search_method": self._search_method if self._index_built else "lazy",
             "index_built": self._index_built,
         }
 
@@ -473,7 +583,7 @@ class UnifiedKnowledgeBase:
     - security_kb_extension.sqlite: Optional CVE vulnerability intelligence
     """
 
-    def __init__(self, knowledge_dir: Optional[Path] = None):
+    def __init__(self, knowledge_dir: Optional[Path] = None, kb_path: Optional[Path] = None):
         if knowledge_dir is None:
             # v3.0: knowledge/ is directly under project root (not assets/knowledge)
             knowledge_dir = Path(__file__).parent.parent / "knowledge"
@@ -483,7 +593,7 @@ class UnifiedKnowledgeBase:
         # Dual-database architecture (v2.0.1+)
         # - security_kb.sqlite: Core knowledge base (CWE, CAPEC, ATT&CK, STRIDE, etc.)
         # - security_kb_extension.sqlite: CVE vulnerability data (optional, 300MB+)
-        self.sqlite_core_path = self.knowledge_dir / "security_kb.sqlite"
+        self.sqlite_core_path = Path(kb_path) if kb_path else (self.knowledge_dir / "security_kb.sqlite")
         self.sqlite_extension_path = self.knowledge_dir / "security_kb_extension.sqlite"
         self.sqlite_path = self.sqlite_core_path
 
@@ -511,7 +621,7 @@ class UnifiedKnowledgeBase:
     def _get_extension_connection(self) -> Optional[sqlite3.Connection]:
         """Get SQLite connection to extension database (CVE index)."""
         if self.sqlite_extension_path.exists():
-            return sqlite3.connect(str(self.sqlite_extension_path))
+            return _connect_readonly_sqlite(self.sqlite_extension_path)
         return None
 
     # =========================================================================
@@ -626,10 +736,9 @@ class UnifiedKnowledgeBase:
                 # Convert bytes to numpy array
                 stored_embedding = self._np.frombuffer(embedding_bytes, dtype=self._np.float32)
 
-                # Compute cosine similarity
-                similarity = self._np.dot(query_embedding, stored_embedding) / (
-                    self._np.linalg.norm(query_embedding) * self._np.linalg.norm(stored_embedding)
-                )
+                # Compute cosine similarity with zero-norm guard
+                denom = float(self._np.linalg.norm(query_embedding) * self._np.linalg.norm(stored_embedding))
+                similarity = float(self._np.dot(query_embedding, stored_embedding) / denom) if denom > 1e-12 else 0.0
 
                 if similarity >= min_score:
                     results.append({
@@ -783,10 +892,10 @@ class UnifiedKnowledgeBase:
 
         try:
             with open(path, 'r', encoding='utf-8') as f:
-                data = yaml.safe_load(f) or {}
+                data = safe_load_yaml_bounded(f.read()) or {}
             self._yaml_cache[filename] = data
             return data
-        except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
+        except (yaml.YAMLError, OSError, UnicodeDecodeError, ValueError) as e:
             logger.error(f"Error loading {path}: {e}")
             return {}
 
@@ -826,7 +935,7 @@ class UnifiedKnowledgeBase:
         if not self.sqlite_path.exists():
             logger.warning(f"SQLite database not found: {self.sqlite_path}")
             return None
-        return sqlite3.connect(str(self.sqlite_path))
+        return _connect_readonly_sqlite(self.sqlite_path)
 
     def get_sqlite_cwe(self, cwe_id: str) -> Optional[Dict]:
         """Get CWE from SQLite database."""
@@ -968,7 +1077,7 @@ class UnifiedKnowledgeBase:
                 {
                     "technique_id": r[0],
                     "technique_name": r[1],
-                    "tactics": [t.strip() for t in r[2].split(',')] if r[2] else []
+                    "tactics": _parse_json_or_csv(r[2])
                 }
                 for r in cursor.fetchall()
             ]
@@ -998,7 +1107,7 @@ class UnifiedKnowledgeBase:
                 {
                     "technique_id": r[0],
                     "technique_name": r[1],
-                    "tactics": [t.strip() for t in r[2].split(',')] if r[2] else [],
+                    "tactics": _parse_json_or_csv(r[2]),
                     "description": (r[3][:200] + "...") if r[3] and len(r[3]) > 200 else r[3]
                 }
                 for r in cursor.fetchall()
@@ -1074,8 +1183,8 @@ class UnifiedKnowledgeBase:
                 "stix_id": row[1],
                 "name": row[2],
                 "description": row[3],
-                "tactics": [t.strip() for t in row[4].split(',')] if row[4] else [],
-                "platforms": [p.strip() for p in row[5].split(',')] if row[5] else [],
+                "tactics": _parse_json_or_csv(row[4]),
+                "platforms": _parse_json_or_csv(row[5]),
                 "detection": row[6],
                 "is_subtechnique": bool(row[7]),
                 "parent_technique": row[8],
@@ -1170,15 +1279,15 @@ class UnifiedKnowledgeBase:
                     {
                         "technique_id": r[0],
                         "name": r[1],
-                        "tactics": [t.strip() for t in r[2].split(',')] if r[2] else [],
+                        "tactics": _parse_json_or_csv(r[2]),
                         "match_snippet": r[3]
                     }
                     for r in cursor.fetchall()
                 ]
             except (sqlite3.OperationalError, sqlite3.DatabaseError):
                 # Fallback to LIKE search (handles FTS errors and corrupted indexes)
-                # Escape LIKE wildcards to prevent unexpected pattern matching
-                like_query = query.replace("%", "\\%").replace("_", "\\_")
+                # Escape backslash first, then LIKE wildcards
+                like_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 cursor.execute("""
                     SELECT id, name, tactics, description
                     FROM attack_technique
@@ -1189,7 +1298,7 @@ class UnifiedKnowledgeBase:
                     {
                         "technique_id": r[0],
                         "name": r[1],
-                        "tactics": [t.strip() for t in r[2].split(',')] if r[2] else [],
+                        "tactics": _parse_json_or_csv(r[2]),
                         "description": (r[3][:150] + "...") if r[3] and len(r[3]) > 150 else r[3]
                     }
                     for r in cursor.fetchall()
@@ -1367,18 +1476,95 @@ class UnifiedKnowledgeBase:
             }
 
     def get_llm_threat(self, llm_id: str) -> Dict:
-        """Query OWASP LLM Top 10 threat."""
-        data = self._load_yaml("llm-threats.yaml")
-        if not data:
-            return {"error": "LLM threats knowledge base not found"}
-
-        llm_id = llm_id.upper()
+        """Query OWASP LLM Top 10, Agentic ASI, MCP, or agent attack chain threats."""
+        target_id = llm_id.upper()
+        data = self._load_yaml("llm-threats.yaml") or {}
         owasp_top10 = data.get("owasp_llm_top10", {})
+        if target_id in owasp_top10:
+            return owasp_top10[target_id]
 
-        if llm_id not in owasp_top10:
-            return {"error": f"Invalid LLM ID: {llm_id}. Valid: {list(owasp_top10.keys())}"}
+        agentic_data = self._load_yaml("agentic-threats.yaml") or {}
+        agentic_top10 = agentic_data.get("owasp_agentic_top10", {})
+        mcp_threats = agentic_data.get("owasp_mcp_threats", {})
+        if target_id in agentic_top10:
+            return agentic_top10[target_id]
+        if target_id in mcp_threats:
+            return mcp_threats[target_id]
 
-        return owasp_top10[llm_id]
+        conn = self._get_sqlite_connection()
+        if conn:
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT id, name, description, source, stride_categories, cwes, attack_techniques, atlas_techniques, kill_chain_phases, severity, related_controls FROM agentic_threat WHERE UPPER(id) = ?",
+                    (target_id,),
+                )
+                row = cur.fetchone()
+                if row:
+                    return {
+                        "id": row[0],
+                        "name": row[1],
+                        "description": row[2],
+                        "source": row[3],
+                        "stride_categories": _parse_json_or_csv(row[4]),
+                        "cwes": _parse_json_or_csv(row[5]),
+                        "attack_techniques": _parse_json_or_csv(row[6]),
+                        "atlas_techniques": _parse_json_or_csv(row[7]),
+                        "kill_chain_phases": _parse_json_or_csv(row[8]),
+                        "severity": row[9],
+                        "related_controls": _parse_json_or_csv(row[10]),
+                    }
+                cur.execute(
+                    "SELECT id, name, description, attack_techniques, kill_chain, sao_sequence, related_asi, severity FROM agent_attack_chain WHERE UPPER(id) = ?",
+                    (target_id,),
+                )
+                crow = cur.fetchone()
+                if crow:
+                    return {
+                        "id": crow[0],
+                        "name": crow[1],
+                        "description": crow[2],
+                        "attack_techniques": _parse_json_or_csv(crow[3]),
+                        "kill_chain": _parse_json_or_csv(crow[4]),
+                        "sao_sequence": crow[5],
+                        "related_asi": _parse_json_or_csv(crow[6]),
+                        "severity": crow[7],
+                    }
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                conn.close()
+
+        valid_ids = list(owasp_top10.keys()) + list(agentic_top10.keys()) + list(mcp_threats.keys())
+        return {"error": f"Invalid LLM/Agentic ID: {target_id}. Valid examples: {valid_ids}"}
+
+    def _get_sqlite_agentic_summary(self) -> Dict[str, Any]:
+        """Load agentic_threat and agent_attack_chain summaries from SQLite if present."""
+        summary: Dict[str, Any] = {"agentic_threats": {}, "agent_attack_chains": {}}
+        conn = self._get_sqlite_connection()
+        if not conn:
+            return summary
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT id, name, stride_categories, severity FROM agentic_threat ORDER BY id")
+            for r in cur.fetchall():
+                summary["agentic_threats"][r[0]] = {
+                    "name": r[1] or "",
+                    "stride_categories": _parse_json_or_csv(r[2]),
+                    "severity": r[3] or "",
+                }
+            cur.execute("SELECT id, name, related_asi, severity FROM agent_attack_chain ORDER BY id")
+            for r in cur.fetchall():
+                summary["agent_attack_chains"][r[0]] = {
+                    "name": r[1] or "",
+                    "related_asi": _parse_json_or_csv(r[2]),
+                    "severity": r[3] or "",
+                }
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+        return summary
 
     def get_ai_component(self, component: str) -> Dict:
         """Query AI component threats."""
@@ -1983,16 +2169,19 @@ class UnifiedKnowledgeBase:
                 SELECT test_type, test_id, test_name, test_detail, relevance
                 FROM v_stride_all_tests
                 WHERE stride_code = ?
-                ORDER BY test_type, relevance DESC, test_id
+                ORDER BY test_type,
+                    CASE relevance WHEN 'primary' THEN 1 WHEN 'secondary' THEN 2 ELSE 3 END,
+                    test_id
             """, (stride_code,))
 
             rows = cursor.fetchall()
 
-            # Group by test type
-            tests_by_type = {"wstg": [], "mastg": [], "asvs": []}
+            # Group by test type safely without crashing on unknown test_type
+            tests_by_type: Dict[str, List[Dict]] = {"wstg": [], "mastg": [], "asvs": []}
             for row in rows:
                 test_type, test_id, test_name, test_detail, relevance = row
-                tests_by_type[test_type].append({
+                bucket = tests_by_type.setdefault(str(test_type), [])
+                bucket.append({
                     "test_id": test_id,
                     "name": test_name,
                     "detail": test_detail,
@@ -2011,6 +2200,8 @@ class UnifiedKnowledgeBase:
                 "total_tests": len(rows),
                 "tests": tests_by_type,
             }
+        except sqlite3.OperationalError as e:
+            return {"error": f"Verification set table/view not available: {e}", "hint": "Use --stride-controls or YAML verification-mappings.yaml"}
         finally:
             conn.close()
 
@@ -2039,16 +2230,19 @@ class UnifiedKnowledgeBase:
                 SELECT test_type, test_id, test_name, relevance
                 FROM v_cwe_all_tests
                 WHERE cwe_id = ?
-                ORDER BY test_type, relevance DESC, test_id
+                ORDER BY test_type,
+                    CASE relevance WHEN 'primary' THEN 1 WHEN 'secondary' THEN 2 ELSE 3 END,
+                    test_id
             """, (cwe_id,))
 
             rows = cursor.fetchall()
 
-            # Group by test type
-            tests_by_type = {"wstg": [], "mastg": [], "asvs": []}
+            # Group by test type safely without crashing on unknown test_type
+            tests_by_type: Dict[str, List[Dict]] = {"wstg": [], "mastg": [], "asvs": []}
             for row in rows:
                 test_type, test_id, test_name, relevance = row
-                tests_by_type[test_type].append({
+                bucket = tests_by_type.setdefault(str(test_type), [])
+                bucket.append({
                     "test_id": test_id,
                     "name": test_name,
                     "relevance": relevance,
@@ -2065,6 +2259,8 @@ class UnifiedKnowledgeBase:
                 "total_tests": len(rows),
                 "tests": tests_by_type,
             }
+        except sqlite3.OperationalError as e:
+            return {"error": f"Verification set table/view not available: {e}", "hint": "Use --cwe with --mitigations"}
         finally:
             conn.close()
 
@@ -2126,6 +2322,8 @@ class UnifiedKnowledgeBase:
                 "total_requirements": len(rows),
                 "chapters": chapters,
             }
+        except sqlite3.OperationalError as e:
+            return {"error": f"ASVS verification table not available in SQLite: {e}"}
         finally:
             conn.close()
 
@@ -2182,6 +2380,8 @@ class UnifiedKnowledgeBase:
                 "total_requirements": len(requirements),
                 "requirements": requirements,
             }
+        except sqlite3.OperationalError as e:
+            return {"error": f"ASVS verification table not available in SQLite: {e}"}
         finally:
             conn.close()
 
@@ -2234,6 +2434,8 @@ class UnifiedKnowledgeBase:
                 "total_tests": len(tests),
                 "tests": tests,
             }
+        except sqlite3.OperationalError as e:
+            return {"error": f"WSTG verification table not available in SQLite: {e}"}
         finally:
             conn.close()
 
@@ -2295,6 +2497,8 @@ class UnifiedKnowledgeBase:
                 "total_tests": len(tests),
                 "tests": tests,
             }
+        except sqlite3.OperationalError as e:
+            return {"error": f"MASTG verification table not available in SQLite: {e}"}
         finally:
             conn.close()
 
@@ -2352,6 +2556,8 @@ class UnifiedKnowledgeBase:
                 "total_tests": stats["wstg_tests"] + stats["mastg_tests"],
                 "total_requirements": stats["asvs_requirements"],
             }
+        except sqlite3.OperationalError as e:
+            return {"error": f"Verification set tables not available in SQLite: {e}"}
         finally:
             conn.close()
 
@@ -2417,14 +2623,32 @@ class UnifiedKnowledgeBase:
         if not data:
             return {"error": "security-design.yaml not found"}
 
-        domain_upper = domain.upper()
+        domain_aliases = {
+            "AUTHENTICATION": "AUTHN",
+            "AUTHORIZATION": "AUTHZ",
+            "INPUT_VALIDATION": "INPUT",
+            "INPUT-VALIDATION": "INPUT",
+            "OUTPUT_ENCODING": "OUTPUT",
+            "OUTPUT-ENCODING": "OUTPUT",
+            "CLIENT_SIDE": "CLIENT",
+            "CLIENT-SIDE": "CLIENT",
+            "CRYPTOGRAPHY": "CRYPTO",
+            "LOGGING": "LOG",
+            "ERROR_HANDLING": "ERROR",
+            "ERROR-HANDLING": "ERROR",
+            "API_SECURITY": "API",
+            "API-SECURITY": "API",
+            "DATA_PROTECTION": "DATA",
+            "DATA-PROTECTION": "DATA",
+        }
+        domain_upper = domain_aliases.get(domain.upper(), domain.upper())
 
         # Check core domains
         core_domains = data.get("core_domains", {})
         for key, domain_data in core_domains.items():
-            if domain_data.get("code") == domain_upper:
+            if domain_data.get("code") == domain_upper or key.upper() == domain_upper:
                 return {
-                    "domain_code": domain_upper,
+                    "domain_code": domain_data.get("code", domain_upper),
                     "domain_name": domain_data.get("name", ""),
                     "sequence": domain_data.get("seq", ""),
                     "stride_category": domain_data.get("stride_category", ""),
@@ -2598,7 +2822,7 @@ class UnifiedKnowledgeBase:
         if not stride_key:
             return {"error": f"Invalid STRIDE code: {stride_code}. Use S, T, R, I, D, or E"}
 
-        mappings = data.get("stride_compliance_mapping", {})
+        mappings = data.get("stride_compliance_mappings") or data.get("stride_compliance_mapping", {})
         stride_mapping = mappings.get(stride_key, {})
 
         if not stride_mapping:
@@ -2612,10 +2836,11 @@ class UnifiedKnowledgeBase:
         return {
             "stride_code": stride_code.upper(),
             "stride_name": stride_key.replace("_", " ").title(),
-            "asvs_chapters": stride_mapping.get("asvs", []),
+            "asvs_chapters": stride_mapping.get("owasp_asvs", stride_mapping.get("asvs", [])),
             "nist_families": stride_mapping.get("nist_800_53", []),
-            "cis_controls": stride_mapping.get("cis", []),
-            "iso27001_controls": stride_mapping.get("iso27001", []),
+            "cis_controls": stride_mapping.get("cis_controls", stride_mapping.get("cis", [])),
+            "csa_ccm": stride_mapping.get("csa_ccm", []),
+            "iso27001_controls": stride_mapping.get("iso27001", stride_mapping.get("iso_42001", [])),
         }
 
 
@@ -2847,6 +3072,9 @@ Examples:
     parser.add_argument("--verification-stats", action="store_true",
         help="Show Verification Set statistics (WSTG, MASTG, ASVS)"
     )
+    parser.add_argument("--kb-path",
+        help="Explicit path to security_kb.sqlite (for isolated testing)"
+    )
 
     args = parser.parse_args()
 
@@ -2854,7 +3082,7 @@ Examples:
     nvd_api_key = args.nvd_api_key or os.environ.get("NVD_API_KEY")
 
     # Initialize knowledge base
-    kb = UnifiedKnowledgeBase()
+    kb = UnifiedKnowledgeBase(kb_path=Path(args.kb_path) if args.kb_path else None)
     result = None
 
     # Execute query
@@ -3007,8 +3235,12 @@ Examples:
         result = kb.get_llm_threat(args.llm)
 
     elif args.all_llm:
-        data = kb._load_yaml("llm-threats.yaml")
+        data = kb._load_yaml("llm-threats.yaml") or {}
         owasp_top10 = data.get("owasp_llm_top10", {})
+        agentic_data = kb._load_yaml("agentic-threats.yaml") or {}
+        agentic_top10 = agentic_data.get("owasp_agentic_top10", {})
+        mcp_threats = agentic_data.get("owasp_mcp_threats", {})
+        sqlite_agentic = kb._get_sqlite_agentic_summary()
         result = {
             "owasp_llm_top10": {
                 llm_id: {
@@ -3017,7 +3249,25 @@ Examples:
                     "severity": info.get("severity", ""),
                 }
                 for llm_id, info in owasp_top10.items()
-            }
+            },
+            "owasp_agentic_top10": {
+                asi_id: {
+                    "name": info.get("name", ""),
+                    "stride_categories": info.get("stride_categories", []),
+                    "severity": info.get("severity", ""),
+                }
+                for asi_id, info in agentic_top10.items()
+            },
+            "owasp_mcp_threats": {
+                mcp_id: {
+                    "name": info.get("name", ""),
+                    "stride_categories": info.get("stride_categories", []),
+                    "severity": info.get("severity", ""),
+                }
+                for mcp_id, info in mcp_threats.items()
+            },
+            "sqlite_agentic_threats": sqlite_agentic.get("agentic_threats", {}),
+            "sqlite_agent_attack_chains": sqlite_agentic.get("agent_attack_chains", {}),
         }
 
     elif args.ai_component:
@@ -3130,12 +3380,27 @@ Examples:
         searcher = SemanticSearcher(kb.sqlite_path)
         result = searcher.get_index_stats()
 
-    # Verification Set handlers (v2.0 new)
+    # Verification Set handlers (v2.0 new, graceful if verification tables absent)
     elif args.stride_tests:
         result = kb.get_stride_tests(args.stride_tests)
 
     elif args.cwe_tests:
         result = kb.get_cwe_tests(args.cwe_tests)
+
+    elif args.asvs_level and args.asvs_chapter:
+        level_res = kb.get_asvs_by_level(args.asvs_level)
+        ch = args.asvs_chapter.upper()
+        if not ch.startswith("V"):
+            ch = "V" + ch
+        if "error" in level_res:
+            result = level_res
+        else:
+            ch_data = level_res.get("chapters", {}).get(ch)
+            result = (
+                {"level": level_res["level"], "chapter": ch, **ch_data}
+                if ch_data
+                else {"error": f"No {level_res['level']} requirements for chapter {ch}"}
+            )
 
     elif args.asvs_level:
         result = kb.get_asvs_by_level(args.asvs_level)
@@ -3161,6 +3426,9 @@ Examples:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         print(json.dumps(result, ensure_ascii=False))
+
+    if isinstance(result, dict) and "error" in result:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-<!-- Threat Modeling Skill | Version 3.2.0 (20260512a) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
+<!-- Threat Modeling Skill | Version 3.3.0 (20261130b) | https://github.com/fr33d3m0n/threat-modeling | License: BSD-3-Clause -->
 
 # Phase 7: Mitigation Planning
 
@@ -65,11 +65,11 @@ Design specific mitigation measures MIT-xxx for each VR-xxx, including executabl
 **Step 1: Read Upstream Data** (BLOCKING - MUST execute)
 ```bash
 # Read P6 validated risks
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --summary --root .
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --type risks --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --type risks --root .
 
 # Or read directly
-cat .phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
 ```
 ⛔ If P6 YAML does not exist or is invalid → STOP and return to complete P6
 
@@ -93,15 +93,15 @@ cat .phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
 
 ⛔ PLANNING CHECK
 - Sub-tasks decomposed? [YES/NO]
-- Ready to TaskCreate? [YES/NO]
+- Ready to enter S3-EXECUTING (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-07`)? [YES/NO]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-**Step 3**: ⚠️ `TaskCreate` ALL sub-tasks before implementation (MANDATORY).
+**Step 3**: Confirm the phase sub-tasks in the execution plan and transition TESM to `S3-EXECUTING` (`python3 "${CLAUDE_SKILL_DIR}/scripts/task_state.py" --state "Risk_Assessment_Report/.phase_working/{SESSION_ID}/task_queue.yaml" --set-phase --phase S3 --id T-07`); mirror on the host task list only per `SKILL.md` "Task Surface Sync".
 
 **Step 4: Multi-Perspective Parallel Analysis** (RECOMMENDED)
 
-Launch 5 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `model: "opus"`). Each receives P6 validated risks + its perspective prompt, independently designs mitigations for all VR-xxx:
+Launch 5 `‖` sub-agents via the host's parallel sub-agent tool (read-only workers return results to the Lead single writer). Each receives P6 validated risks + its perspective prompt, independently designs mitigations for all VR-xxx:
 
 **‖ Architect**: "Design mitigations from an architecture perspective. Focus: structural remediation (component isolation, defense-in-depth reinforcement, trust boundary hardening), architectural refactoring recommendations, dependency decoupling to reduce blast radius."
 
@@ -116,18 +116,18 @@ Launch 5 `‖` sub-agents via `Task` tool (`subagent_type: "general-purpose"`, `
 **Merge**: For each VR-xxx → synthesize MIT-xxx combining: architectural fix (Architect) + code patch (Code Auditor) + control selection (Security Researcher) + bypass resistance (Penetration Tester) + validation plan (Tester).
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-### ⚡ EXECUTION — TaskUpdate(in_progress) → Execute → Verify → TaskUpdate(completed) | Fail → Retry 3x → CHECKPOINT
+### ⚡ EXECUTION — S3-EXECUTING → Execute → Verify → S4-REFLECTING | Fail → Retry 3x → CHECKPOINT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 **Output Sequence** (CRITICAL):
-1. **Write YAML first**: `.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml`
-2. **Write MD after**: `.phase_working/{SESSION_ID}/reports/P7-MITIGATION-PLAN.md`
+1. **Write YAML first**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml`
+2. **Write MD after**: `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P7-MITIGATION-PLAN.md`
 
 **Key KB Queries**:
 ```bash
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --cwe CWE-89 --mitigations      # CWE-specific mitigations
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --control authentication         # Security control details
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --asvs-level L2                  # ASVS requirements
+${CLAUDE_SKILL_DIR}/kb --cwe CWE-89 --mitigations      # CWE-specific mitigations
+${CLAUDE_SKILL_DIR}/kb --control authentication         # Security control details
+${CLAUDE_SKILL_DIR}/kb --asvs-level L2                  # ASVS requirements
 ```
 
 **Mitigation Coverage Verification**:
@@ -169,8 +169,8 @@ ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --asvs-level L2                  # ASVS requ
 
 ### ⚠️ Dual Output (YAML first → MD second)
 
-1. **YAML** (PRIMARY): `.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml`
-2. **MD** (SECONDARY): `.phase_working/{SESSION_ID}/reports/P7-MITIGATION-PLAN.md`
+1. **YAML** (PRIMARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml`
+2. **MD** (SECONDARY): `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P7-MITIGATION-PLAN.md`
 - **Input**: Read `P6_validated_risks.yaml` (❌ NOT .md reports)
 - ❌ Writing only .md without .yaml | ✅ .yaml is the authoritative data source
 
@@ -184,10 +184,10 @@ ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --asvs-level L2                  # ASVS requ
 ### Validation Gate
 
 Phase 7 CANNOT complete until:
-1. `.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml` exists and is valid YAML
+1. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P7_mitigation_plan.yaml` exists and is valid YAML
 2. Every validated risk (VR-xxx) has corresponding mitigation (MIT-xxx)
 3. Implementation steps are specific (not generic)
-4. `.phase_working/{SESSION_ID}/reports/P7-MITIGATION-PLAN.md` exists
+4. `Risk_Assessment_Report/.phase_working/{SESSION_ID}/reports/P7-MITIGATION-PLAN.md` exists
 
 ---
 
@@ -206,7 +206,7 @@ Phase 7 CANNOT complete until:
 
 ## Input Context
 
-← P6: `validated_risks` from `.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml`
+← P6: `validated_risks` from `Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml`
 
 ### ⚠️ MANDATORY: Query P6 Data Before Planning
 
@@ -214,19 +214,19 @@ Phase 7 CANNOT complete until:
 
 ```bash
 # Step 1: Get P6 risk summary for overview
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --summary --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --summary --root .
 
 # Step 2: Get detailed validated risks (PRIMARY input)
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --type risks --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --query --phase 6 --type risks --root .
 
 # Step 3: Verify P6 coverage for completeness
-python ${SKILL_PATH:-$CLAUDE_SKILL_DIR}/scripts/phase_data.py --verify-p6-coverage --root .
+python ${CLAUDE_SKILL_DIR}/scripts/phase_data.py --verify-p6-coverage --root .
 ```
 
 **Or read YAML directly**:
 ```bash
 # PRIMARY source - REQUIRED
-cat .phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
+cat Risk_Assessment_Report/.phase_working/{SESSION_ID}/data/P6_validated_risks.yaml
 ```
 
 **CRITICAL**: Every VR-xxx in P6 MUST have a corresponding MIT-xxx mitigation!
@@ -252,11 +252,11 @@ Design specific mitigation measures and implementation plans for each validated 
 
 **Query Commands**:
 ```bash
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --cwe CWE-89 --mitigations      # CWE-specific mitigations
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --control authentication         # Security control details
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --asvs-level L2                  # ASVS requirements
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --asvs-chapter V4                # ASVS by chapter
-${SKILL_PATH:-$CLAUDE_SKILL_DIR}/kb --wstg-category ATHN              # OWASP WSTG tests
+${CLAUDE_SKILL_DIR}/kb --cwe CWE-89 --mitigations      # CWE-specific mitigations
+${CLAUDE_SKILL_DIR}/kb --control authentication         # Security control details
+${CLAUDE_SKILL_DIR}/kb --asvs-level L2                  # ASVS requirements
+${CLAUDE_SKILL_DIR}/kb --asvs-chapter V4                # ASVS by chapter
+${CLAUDE_SKILL_DIR}/kb --wstg-category ATHN              # OWASP WSTG tests
 ```
 
 ### KB Mitigation Sources (MANDATORY per GAP-4 Contract)
